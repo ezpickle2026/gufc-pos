@@ -356,8 +356,10 @@ CREATE TABLE IF NOT EXISTS commercial_meters (
 -- delivered and pulled out, acknowledged by the recipient's signature.
 -- Linked to the POS sale (sale_id) or to the For Delivery order (pending_id,
 -- whose sale_id is set once it is marked delivered). Accounting's Generate
--- Billing uses the pull-outs recorded here. Locked once signed; a void
--- (Admin / Manager / Accounting, before billing) lets the driver redo it.
+-- Billing uses the pull-outs recorded here. Locked for the driver once
+-- signed; before billing Accounting / Admin can correct the cylinders
+-- (reason required, audited), or a void (Admin / Manager / Accounting)
+-- lets the driver redo it.
 CREATE TABLE IF NOT EXISTS delivery_records (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     record_no TEXT UNIQUE NOT NULL,
@@ -373,7 +375,10 @@ CREATE TABLE IF NOT EXISTS delivery_records (
     status TEXT NOT NULL DEFAULT 'SIGNED' CHECK(status IN ('SIGNED','VOID')),
     voided_by INTEGER REFERENCES users(id),
     voided_at TEXT,
-    void_reason TEXT
+    void_reason TEXT,
+    edited_by INTEGER REFERENCES users(id),
+    edited_at TEXT,
+    edit_reason TEXT
 );
 
 CREATE TABLE IF NOT EXISTS delivery_record_cylinders (
@@ -1137,6 +1142,14 @@ def migrate_schema():
             conn.execute("INSERT OR IGNORE INTO role_permissions (role_name, module_key) VALUES ('SUPERVISOR', 'transfers')")
         conn.execute("INSERT INTO schema_migrations (migration_key) VALUES (?)", (MIGRATION_KEY,))
         conn.commit()
+
+    # 36. A driver's signed record can be corrected by Accounting / Admin
+    #     before billing (wrong serial, tare, gross or a missed pull-out).
+    #     Who corrected it last, when and why; the before/after is in the Audit Log.
+    for col, typ in (("edited_by", "INTEGER REFERENCES users(id)"), ("edited_at", "TEXT"), ("edit_reason", "TEXT")):
+        if not _column_exists(conn, "delivery_records", col):
+            conn.execute(f"ALTER TABLE delivery_records ADD COLUMN {col} {typ}")
+    conn.commit()
 
     conn.close()
 

@@ -7210,6 +7210,9 @@ def void_commercial_billing(did):
 
 DELIVERY_RECORD_VIEW_ROLES = ("ADMIN", "MANAGER", "ACCOUNTING")
 DELIVERY_RECORD_VOID_ROLES = ("ADMIN", "MANAGER", "ACCOUNTING")
+# Correct a signed record's serials / weights / pull-outs before billing,
+# when the driver typed something wrong (Admin also means Operation Head).
+DELIVERY_RECORD_EDIT_ROLES = ("ADMIN", "ACCOUNTING")
 MAX_SIGNATURE_LEN = 600_000  # data URL of a phone-sized PNG signature
 
 
@@ -7227,21 +7230,27 @@ def _record_out(conn, r, with_signature=True):
         "SELECT * FROM delivery_record_cylinders WHERE record_id=? ORDER BY kind, id", (r["id"],)).fetchall()]
     extra = conn.execute(
         """SELECT c.name customer_name, c.account_no, u.name driver_name, l.name location_name,
-                  s.sale_no, s.dr_no, ps.pending_no, vu.name voided_by_name
+                  s.sale_no, s.dr_no, ps.pending_no, vu.name voided_by_name, eu.name edited_by_name
            FROM delivery_records dr JOIN customers c ON c.id=dr.customer_id JOIN users u ON u.id=dr.driver_id
            LEFT JOIN locations l ON l.id=dr.location_id
            LEFT JOIN pending_sales ps ON ps.id=dr.pending_id
            LEFT JOIN sales s ON s.id=COALESCE(dr.sale_id, ps.sale_id)
-           LEFT JOIN users vu ON vu.id=dr.voided_by WHERE dr.id=?""", (r["id"],)).fetchone()
+           LEFT JOIN users vu ON vu.id=dr.voided_by
+           LEFT JOIN users eu ON eu.id=dr.edited_by WHERE dr.id=?""", (r["id"],)).fetchone()
     out = {**dict(r), **dict(extra)}
     if not with_signature:
         out.pop("signature", None)
     out["recorded_at"] = _local_ts(r["recorded_at"])
     out["voided_at"] = _local_ts(r["voided_at"])
+    out["edited_at"] = _local_ts(r["edited_at"])
     out["delivered"] = [c for c in cyls if c["kind"] == "DELIVERED"]
     out["pullouts"] = [c for c in cyls if c["kind"] == "PULLOUT"]
     out["delivered_net_kg"] = round(sum(c["net_kg"] for c in out["delivered"]), 2)
     out["total_residual_kg"] = round(sum(c["net_kg"] for c in out["pullouts"]), 2)
+    sale_id = r["sale_id"] or (conn.execute("SELECT sale_id FROM pending_sales WHERE id=?", (r["pending_id"],))
+                               .fetchone() or {"sale_id": None})["sale_id"]
+    out["billed"] = bool(sale_id and conn.execute(
+        "SELECT 1 FROM commercial_deliveries WHERE source_sale_id=? AND status!='CANCELLED'", (sale_id,)).fetchone())
     return out
 
 
@@ -7400,6 +7409,39 @@ def set_delivery_assignment():
     return jsonify(ok=True)
 
 
+def _record_cylinders_from(d, expected, ref):
+    """Validate the delivered / pulled-out cylinders of a driver record (as
+    typed by the driver, or as corrected by Accounting / Admin). Returns the
+    rows (kind, serial, tare, gross, net) of each."""
+    def rows(key, kind):
+        out = []
+        for i, c in enumerate(d.get(key) or [], start=1):
+            label = f"{'Delivered' if kind == 'DELIVERED' else 'Pull-out'} #{i}"
+            serial = (c.get("serial_no") or "").strip()
+            if not serial:
+                raise ValueError(f"{label}: serial number is required")
+            tare = _num(c.get("tare_weight"), f"{label} tare weight")
+            gross = _num(c.get("gross_weight"), f"{label} gross weight")
+            if tare <= 0 or gross <= 0:
+                raise ValueError(f"{label} ({serial}): weights must be positive")
+            net = round(gross - tare, 2)
+            if net < 0:
+                raise ValueError(f"{label} ({serial}): gross weight can't be less than the tare weight")
+            if net > 50.5:
+                raise ValueError(f"{label} ({serial}): {net} kg of LPG is more than a full 50kg cylinder — check the weights")
+            out.append((kind, serial[:60], tare, gross, net))
+        return out
+    delivered = rows("delivered", "DELIVERED")
+    pullouts = rows("pullouts", "PULLOUT")
+    if len(delivered) != expected:
+        raise ValueError(f"{ref} has {expected} x 50kg to deliver — record {expected} delivered cylinder(s) "
+                         f"(you entered {len(delivered)}). If fewer were delivered, have the order corrected first.")
+    serials = [c[1].upper() for c in delivered]
+    if len(set(serials)) != len(serials):
+        raise ValueError("The same serial number is entered twice under Delivered")
+    return delivered, pullouts
+
+
 @app.post("/api/delivery-records")
 @roles_or_module_required("ADMIN", module="driver_deliveries")
 def create_delivery_record():
@@ -7443,32 +7485,7 @@ def create_delivery_record():
         if not row["customer_id"]:
             raise ValueError("This delivery has no customer account")
 
-        def rows(key, kind):
-            out = []
-            for i, c in enumerate(d.get(key) or [], start=1):
-                label = f"{'Delivered' if kind == 'DELIVERED' else 'Pull-out'} #{i}"
-                serial = (c.get("serial_no") or "").strip()
-                if not serial:
-                    raise ValueError(f"{label}: serial number is required")
-                tare = _num(c.get("tare_weight"), f"{label} tare weight")
-                gross = _num(c.get("gross_weight"), f"{label} gross weight")
-                if tare <= 0 or gross <= 0:
-                    raise ValueError(f"{label} ({serial}): weights must be positive")
-                net = round(gross - tare, 2)
-                if net < 0:
-                    raise ValueError(f"{label} ({serial}): gross weight can't be less than the tare weight")
-                if net > 50.5:
-                    raise ValueError(f"{label} ({serial}): {net} kg of LPG is more than a full 50kg cylinder — check the weights")
-                out.append((kind, serial[:60], tare, gross, net))
-            return out
-        delivered = rows("delivered", "DELIVERED")
-        pullouts = rows("pullouts", "PULLOUT")
-        if len(delivered) != expected:
-            raise ValueError(f"{ref} has {expected} x 50kg to deliver — record {expected} delivered cylinder(s) "
-                             f"(you entered {len(delivered)}). If fewer were delivered, have the order corrected first.")
-        serials = [c[1].upper() for c in delivered]
-        if len(set(serials)) != len(serials):
-            raise ValueError("The same serial number is entered twice under Delivered")
+        delivered, pullouts = _record_cylinders_from(d, expected, ref)
         recipient = (d.get("recipient_name") or "").strip()
         if not recipient:
             raise ValueError("Enter the name of the person receiving")
@@ -7518,6 +7535,63 @@ def get_delivery_record(rid):
     if not _can_view_record(conn, session["user"], r):
         conn.close(); return jsonify(error="Forbidden: insufficient permissions"), 403
     out = _record_out(conn, r)
+    conn.close()
+    return jsonify(out)
+
+
+@app.put("/api/delivery-records/<int:rid>")
+@roles_required(*DELIVERY_RECORD_EDIT_ROLES)
+def edit_delivery_record(rid):
+    """Accounting / Admin correct a signed record the driver got wrong
+    (serial, tare, gross, a missed or extra pull-out) so the residual billed
+    is right — without sending the driver back. Not once billed. The
+    recipient's signature stays; the before/after goes to the Audit Log."""
+    d = request.get_json(force=True) or {}
+    reason = (d.get("reason") or "").strip()
+    if not reason:
+        return jsonify(error="Please give a reason for the correction"), 400
+    conn = get_db()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        r = conn.execute("SELECT * FROM delivery_records WHERE id=?", (rid,)).fetchone()
+        if not r:
+            raise LookupError("Not found")
+        if r["status"] != "SIGNED":
+            raise ValueError("This record is void — it can't be edited")
+        sale_id = r["sale_id"] or (conn.execute("SELECT sale_id FROM pending_sales WHERE id=?", (r["pending_id"],))
+                                   .fetchone() or {"sale_id": None})["sale_id"]
+        if sale_id and conn.execute("SELECT 1 FROM commercial_deliveries WHERE source_sale_id=? AND status!='CANCELLED'",
+                                    (sale_id,)).fetchone():
+            raise ValueError("This delivery is already billed — void the billing first, then correct the record")
+        before = conn.execute("SELECT * FROM delivery_record_cylinders WHERE record_id=? ORDER BY kind, id",
+                              (rid,)).fetchall()
+        expected = sum(1 for c in before if c["kind"] == "DELIVERED")
+        delivered, pullouts = _record_cylinders_from(d, expected, r["record_no"])
+
+        def summary(rows):
+            return "; ".join(f"{k[0]} {sn} {t:g}/{g:g}={n:g}kg" for k, sn, t, g, n in rows) or "none"
+        old_rows = [(c["kind"], c["serial_no"], c["tare_weight"], c["gross_weight"], c["net_kg"]) for c in before]
+        new_rows = delivered + pullouts
+        if [tuple(x) for x in old_rows] == [tuple(x) for x in new_rows] and \
+                (d.get("notes") is None or (d.get("notes") or "").strip() == (r["notes"] or "")):
+            raise ValueError("Nothing was changed")
+        old_res = round(sum(c[4] for c in old_rows if c[0] == "PULLOUT"), 2)
+        new_res = round(sum(c[4] for c in pullouts), 2)
+        conn.execute("DELETE FROM delivery_record_cylinders WHERE record_id=?", (rid,))
+        conn.executemany("INSERT INTO delivery_record_cylinders (record_id, kind, serial_no, tare_weight, gross_weight, net_kg) "
+                         "VALUES (?,?,?,?,?,?)", [(rid, *c) for c in new_rows])
+        notes = r["notes"] if d.get("notes") is None else ((d.get("notes") or "").strip()[:500] or None)
+        conn.execute("UPDATE delivery_records SET notes=?, edited_by=?, edited_at=datetime('now'), edit_reason=? WHERE id=?",
+                     (notes, session["user"]["id"], reason[:300], rid))
+        audit(conn, "UPDATE", "DELIVERY_RECORDS", rid,
+              f"{r['record_no']} corrected ({reason[:300]}): residual {old_res} kg -> {new_res} kg. "
+              f"Before: {summary(old_rows)}. After: {summary(new_rows)}")
+        conn.commit()
+        out = _record_out(conn, conn.execute("SELECT * FROM delivery_records WHERE id=?", (rid,)).fetchone())
+    except LookupError as e:
+        conn.rollback(); conn.close(); return jsonify(error=str(e)), 404
+    except ValueError as e:
+        conn.rollback(); conn.close(); return jsonify(error=str(e)), 400
     conn.close()
     return jsonify(out)
 
