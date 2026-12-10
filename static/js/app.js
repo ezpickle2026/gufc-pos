@@ -1229,16 +1229,20 @@ function printDeliveryRecord(r) {
     <div><b>${esc(r.recipient_name)}</b> — signed ${esc(r.recorded_at)}</div>
   </div>`);
 }
-window.viewDeliveryRecord = async (id) => {
+// Accounting / Admin correct a driver's signed record before billing.
+const canEditDeliveryRecord = r => r.status === "SIGNED" && !r.billed && (isAdminLike() || state.user.role === "ACCOUNTING");
+window.viewDeliveryRecord = async (id, onChanged) => {
   let r;
   try { r = await api(`/delivery-records/${id}`); } catch (e) { return; }
   const canVoid = r.status === "SIGNED" && (isAdminLike() || ["MANAGER", "ACCOUNTING"].includes(state.user.role));
+  const canEdit = canEditDeliveryRecord(r);
   openModal(`Delivery Record ${esc(r.record_no)}`, `
     <div style="font-size:13px;line-height:1.6">
       <b>Customer:</b> ${esc(r.customer_name)} (${esc(r.account_no || "")})<br>
       <b>Order:</b> ${esc(r.dr_no || r.sale_no || r.pending_no || "")} &nbsp; <b>Driver:</b> ${esc(r.driver_name)}<br>
       <b>Recorded:</b> ${esc(r.recorded_at)} &nbsp; <span class="badge ${r.status === "VOID" ? "danger" : "green"}">${r.status}</span>
       ${r.status === "VOID" ? `<br><span style="color:var(--danger)">Voided ${esc(r.voided_at || "")} by ${esc(r.voided_by_name || "")}: ${esc(r.void_reason || "")}</span>` : ""}
+      ${r.edited_at ? `<br><span style="font-size:12.5px;color:var(--muted)">✎ Corrected ${esc(r.edited_at)}${r.edited_by_name ? " by " + esc(r.edited_by_name) : ""}: ${esc(r.edit_reason || "")} (before/after in the Audit Log)</span>` : ""}
     </div>
     ${deliveryRecordTables(r)}
     ${r.notes ? `<div style="margin-top:6px;font-size:13px"><b>Notes:</b> ${esc(r.notes)}</div>` : ""}
@@ -1246,21 +1250,99 @@ window.viewDeliveryRecord = async (id) => {
     <img src="${r.signature}" alt="Signature" style="max-width:100%;max-height:140px;background:#fff;border:1px solid var(--border);border-radius:8px">
     <div class="modal-actions">
       ${canVoid ? `<button class="btn danger" id="drVoid">Void</button>` : ""}
+      ${canEdit ? `<button class="btn" id="drEdit">✎ Edit</button>` : ""}
       <button class="btn" id="drPrint">Print</button>
       <button class="btn" onclick="closeModal()">Close</button></div>
   `, () => {
     document.getElementById("drPrint").onclick = () => printDeliveryRecord(r);
+    if (canEdit) document.getElementById("drEdit").onclick = () => openDeliveryRecordEdit(r, onChanged);
     if (canVoid) document.getElementById("drVoid").onclick = async () => {
       const reason = prompt("Reason for voiding this record? The driver can then record the delivery again.");
       if (!reason) return;
       try {
         await api(`/delivery-records/${id}/void`, { method: "POST", body: { reason } });
         closeModal(); toast("Record voided", "success");
-        if (state.view === "sales") loadSalesPage(); else render();
+        if (onChanged) onChanged(); else if (state.view === "sales") loadSalesPage(); else render();
       } catch (e) {}
     };
   });
 };
+
+// Correct a signed record (Accounting / Admin, before billing): fix a serial,
+// tare or gross the driver typed wrong, or add / remove a pull-out. The count
+// of delivered cylinders stays; the recipient's signature is kept.
+function openDeliveryRecordEdit(r, onSaved) {
+  const num = 'type="number" inputmode="decimal" step="0.01" min="0"';
+  const cylRow = (kind, c) => `<tr class="dre-row" data-kind="${kind}">
+      <td class="dre-n" style="color:var(--muted)"></td>
+      <td><input class="dre-serial" value="${esc(c ? c.serial_no : "")}" placeholder="Serial no." style="width:100%;min-width:90px"></td>
+      <td><input class="dre-tare" ${num} value="${c ? c.tare_weight : ""}" style="width:80px"></td>
+      <td><input class="dre-gross" ${num} value="${c ? c.gross_weight : ""}" style="width:80px"></td>
+      <td class="dre-net" style="text-align:right;white-space:nowrap">—</td>
+      <td>${kind === "P" ? `<button class="btn small danger dre-del" type="button" title="Remove this pull-out">&times;</button>` : ""}</td></tr>`;
+  const head = `<tr><th>#</th><th style="text-align:left">Serial No.</th><th>Tare (kg)</th><th>Gross (kg)</th><th style="text-align:right">Net (kg)</th><th></th></tr>`;
+  openModal(`Edit Delivery Record ${esc(r.record_no)}`, `
+    <div style="font-size:13px;margin-bottom:8px">${esc(r.customer_name)} · ${esc(r.dr_no || r.sale_no || r.pending_no || "")} · driver ${esc(r.driver_name)}<br>
+      <span style="color:var(--muted)">Correct what the driver typed wrong. The original values are kept in the Audit Log.</span></div>
+    <h4 style="margin:8px 0 4px">Delivered (full) — ${r.delivered.length}</h4>
+    <table style="width:100%;font-size:13px"><thead>${head}</thead><tbody id="dreDelivered">${r.delivered.map(c => cylRow("D", c)).join("")}</tbody></table>
+    <h4 style="margin:12px 0 4px">Pulled out (residual)</h4>
+    <table style="width:100%;font-size:13px"><thead>${head}</thead><tbody id="drePullouts">${r.pullouts.map(c => cylRow("P", c)).join("")}</tbody></table>
+    <button class="btn small" type="button" id="dreAddPull" style="margin-top:4px">+ Add Pull-out</button>
+    <div id="dreTotals" style="background:var(--bg);padding:8px 10px;border-radius:8px;font-size:13px;margin-top:10px"></div>
+    <div class="field" style="margin-top:10px"><label>Notes</label><input id="dreNotes" value="${esc(r.notes || "")}"></div>
+    <div class="field"><label>Reason for the correction (required)</label><input id="dreReason" placeholder="e.g. driver typed gross 85 instead of 58"></div>
+    <div class="modal-actions"><button class="btn" id="dreCancel">Cancel</button>
+      <button class="btn green" id="dreSave">Save Correction</button></div>
+  `, () => {
+    const rowsOf = kind => [...document.querySelectorAll(`.dre-row[data-kind="${kind}"]`)];
+    const read = row => ({ serial_no: row.querySelector(".dre-serial").value.trim(),
+      tare_weight: row.querySelector(".dre-tare").value, gross_weight: row.querySelector(".dre-gross").value });
+    const recalc = () => {
+      let del = 0, res = 0;
+      ["D", "P"].forEach(kind => rowsOf(kind).forEach((row, i) => {
+        row.querySelector(".dre-n").textContent = i + 1;
+        const t = parseFloat(row.querySelector(".dre-tare").value), g = parseFloat(row.querySelector(".dre-gross").value);
+        const out = row.querySelector(".dre-net");
+        if (isNaN(t) || isNaN(g)) { out.textContent = "—"; out.style.color = "var(--muted)"; return; }
+        const n = g - t;
+        out.textContent = n.toFixed(2);
+        out.style.color = n < 0 || n > 50.5 ? "var(--danger)" : "var(--text)";
+        if (kind === "D") del += n; else res += n;
+      }));
+      document.getElementById("dreTotals").innerHTML = `Delivered net LPG: <b>${del.toFixed(2)} kg</b><br>
+        Residual: <b>${res.toFixed(2)} kg</b> <span style="color:var(--muted)">(was ${r.total_residual_kg.toFixed(2)} kg)</span>`;
+    };
+    const wireDel = row => { const b = row.querySelector(".dre-del"); if (b) b.onclick = () => { row.remove(); recalc(); }; };
+    rowsOf("P").forEach(wireDel);
+    document.getElementById("dreAddPull").onclick = () => {
+      const t = document.createElement("tbody");
+      t.innerHTML = cylRow("P", null);
+      const row = t.firstElementChild;
+      wireDel(row);
+      document.getElementById("drePullouts").appendChild(row); recalc();
+      row.querySelector(".dre-serial").focus();
+    };
+    document.getElementById("modalBody").addEventListener("input", e => { if (e.target.closest(".dre-row")) recalc(); });
+    recalc();
+    document.getElementById("dreCancel").onclick = () => viewDeliveryRecord(r.id, onSaved);
+    document.getElementById("dreSave").onclick = async (ev) => {
+      const delivered = rowsOf("D").map(read), pullouts = rowsOf("P").map(read)
+        .filter(p => p.serial_no || p.tare_weight || p.gross_weight);
+      const bad = [...delivered, ...pullouts].find(c => !c.serial_no || c.tare_weight === "" || c.gross_weight === "");
+      if (bad) { toast("Fill in the serial no., tare and gross weight of every cylinder (remove unused pull-out rows)", "error"); return; }
+      const reason = document.getElementById("dreReason").value.trim();
+      if (!reason) { toast("Give the reason for the correction", "error"); document.getElementById("dreReason").focus(); return; }
+      ev.target.disabled = true;
+      try {
+        const out = await api(`/delivery-records/${r.id}`, { method: "PUT", body: {
+          delivered, pullouts, reason, notes: document.getElementById("dreNotes").value } });
+        toast(`${out.record_no} corrected — residual ${out.total_residual_kg.toFixed(2)} kg`, "success");
+        if (onSaved) onSaved(); else viewDeliveryRecord(r.id);
+      } catch (e) { ev.target.disabled = false; }
+    };
+  });
+}
 
 // Signature pad on a canvas: works with finger, stylus or mouse.
 function initSignaturePad(canvas) {
@@ -1398,7 +1480,7 @@ function openDeliveryRecordForm(o, onSaved) {
     <div class="field"><label>Signature — have the recipient sign below</label>
       <canvas id="drcSig" style="width:100%;height:170px;border:1px dashed #999;border-radius:8px;touch-action:none;background:#fff;display:block"></canvas>
       <button class="btn small" type="button" id="drcSigClear" style="margin-top:6px">Clear signature</button></div>
-    <p style="font-size:12px;color:var(--muted)">By signing, the recipient confirms the cylinders delivered and pulled out above. The record can't be changed after saving.</p>
+    <p style="font-size:12px;color:var(--muted)">By signing, the recipient confirms the cylinders delivered and pulled out above. After saving only Accounting / Admin can correct it.</p>
     <div class="modal-actions"><button class="btn" onclick="closeModal()">Cancel</button>
       <button class="btn green" id="drcSave">Save Signed Record</button></div>
   `, () => {
@@ -1756,7 +1838,9 @@ window.openSaleBilling = async (saleId) => {
       Make sure this delivery wasn't billed there already.</div>` : ""}
     ${rec ? `<div class="field" style="background:#e9f7ef;padding:8px 10px;border-radius:8px;font-size:12.5px">
       ✍ <b>Driver record ${esc(rec.record_no)}</b> — ${esc(rec.driver_name)}, ${esc(rec.recorded_at)}. Received and signed by <b>${esc(rec.recipient_name)}</b>.
-      <button class="btn small" type="button" onclick="viewDeliveryRecord(${rec.id})">View</button>
+      <button class="btn small" type="button" id="sbRecView">View</button>
+      ${rec.edited_at ? `<br><span style="color:var(--muted)">✎ Corrected ${esc(rec.edited_at)}${rec.edited_by_name ? " by " + esc(rec.edited_by_name) : ""}: ${esc(rec.edit_reason || "")}</span><br>` : ""}
+      ${canEditDeliveryRecord(rec) ? `<button class="btn small" type="button" id="sbRecEdit" title="Correct a wrong serial, tare, gross or pull-out the driver typed">✎ Edit residual</button>` : ""}
       ${deliveryRecordTables(rec)}
       <img src="${rec.signature}" alt="Signature" style="max-width:220px;max-height:90px;background:#fff;border:1px solid var(--border);border-radius:6px;margin-top:6px;display:block">
     </div>
@@ -1773,6 +1857,12 @@ window.openSaleBilling = async (saleId) => {
       <button class="btn green" id="sbSave" ${rate ? "" : "disabled"}>Generate Billing</button></div>
   `, () => {
     const resEl = document.getElementById("sbResidual");
+    if (rec) {
+      const back = () => openSaleBilling(saleId);  // reopen with the corrected record
+      document.getElementById("sbRecView").onclick = () => viewDeliveryRecord(rec.id, back);
+      const ed = document.getElementById("sbRecEdit");
+      if (ed) ed.onclick = () => openDeliveryRecordEdit(rec, back);
+    }
     const recalc = () => {
       const residual = parseFloat(resEl.value) || 0;
       const billable = d.delivered_kg - residual;

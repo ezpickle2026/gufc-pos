@@ -32,6 +32,12 @@ model maps cleanly onto Postgres+Prisma if/when you want to migrate.
 
 ## What's new in this update
 
+- **Accounting / Admin can correct a driver's delivery record (residual).** When the Delivery Driver typed a
+  wrong serial number, tare or gross weight, or missed / added a pull-out, **✎ Edit residual** in Generate Billing
+  (or **✎ Edit** on the signed record) lets **Accounting** or the **System Administrator / Operation Head** fix it
+  before billing — no need to void and have the driver redo it. The number of delivered cylinders stays, the
+  recipient's signature is kept, a reason is required, and the before/after values and residual go to the Audit
+  Log; the record shows *Corrected … by …*. Once billed, void the billing first.
 - **Delivery Driver role: 50kg delivery & pull-out record with the customer's signature.** A new built-in
   role, **DELIVERY_DRIVER**, sees only **My Deliveries** on their phone: the 50kg orders of Commercial accounts
   (For Delivery orders and POS sales not yet billed) that the **Dispatcher or Supervisor assigned to them** in the
