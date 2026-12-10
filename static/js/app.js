@@ -3426,13 +3426,28 @@ async function renderReports(c) {
         <div id="salesRepOut" class="table-wrap"></div>
       </div>
       <div class="card">
-        <h3 style="margin-top:0">Inventory Report</h3>
+        <h3 style="margin-top:0">Stock on Hand</h3>
         <div style="margin-bottom:10px">
           <a class="btn small" href="/api/reports/inventory/export?format=xlsx">Export Excel</a>
           <a class="btn small" href="/api/reports/inventory/export?format=pdf">Export PDF</a>
         </div>
         <div id="invRepOut" class="table-wrap"></div>
       </div>
+    </div>
+    <div class="card" style="margin-bottom:16px">
+      <h3 style="margin-top:0">Inventory Report (Beginning / Ending)</h3>
+      <p style="color:var(--muted);font-size:13px;margin:0 0 10px">Per location and product: beginning inventory, what came in,
+        what went out, adjustments and ending inventory — for full cylinders, Solane empties, swapped (other-brand) empties,
+        and tanks out on deposit. Sold is net of voided / edited sales.</p>
+      <div style="display:flex;gap:8px;margin-bottom:10px;flex-wrap:wrap;align-items:center">
+        <input type="date" id="imFrom"><input type="date" id="imTo">
+        <select id="imLoc"><option value="">All locations</option>
+          ${state.locations.map(l => `<option value="${l.id}">${esc(l.name)}</option>`).join("")}</select>
+        <button class="btn" id="runInvMove">Run</button>
+        <a class="btn small" id="imXlsx" href="#">Export Excel</a>
+        <a class="btn small" id="imPdf" href="#">Export PDF</a>
+      </div>
+      <div id="invMoveOut"></div>
     </div>
     <div class="card">
       <h3 style="margin-top:0">Accounts Receivable Report</h3>
@@ -3456,6 +3471,65 @@ async function renderReports(c) {
       </div>
       <div id="swapRepOut"></div>
     </div>`;
+
+  const todayStr = new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+  document.getElementById("imFrom").value = todayStr;
+  document.getElementById("imTo").value = todayStr;
+  const imQs = () => {
+    const qs = new URLSearchParams();
+    const f = document.getElementById("imFrom").value, t = document.getElementById("imTo").value, l = document.getElementById("imLoc").value;
+    if (f) qs.set("from", f); if (t) qs.set("to", t); if (l) qs.set("location_id", l);
+    return qs.toString();
+  };
+  function updateInvMoveLinks() {
+    document.getElementById("imXlsx").href = "/api/reports/inventory-movement/export?format=xlsx&" + imQs();
+    document.getElementById("imPdf").href = "/api/reports/inventory-movement/export?format=pdf&" + imQs();
+  }
+  ["imFrom", "imTo", "imLoc"].forEach(id => document.getElementById(id).addEventListener("change", updateInvMoveLinks));
+  updateInvMoveLinks();
+  async function runInvMove() {
+    let d;
+    try { d = await api("/reports/inventory-movement?" + imQs()); } catch (e) { return; }
+    const signed = v => v > 0 ? `+${v}` : `${v}`;
+    const blank = v => v ? v : "";
+    const section = s => {
+      const brand = s.key === "swapped";
+      const cells = r => `<td style="font-weight:600">${r.beginning}</td>
+        ${s.in_cols.map(c => `<td>${blank(r[c.key])}</td>`).join("")}
+        <td style="color:var(--green,#1e9e5a);font-weight:600">${blank(r.total_in)}</td>
+        ${s.out_cols.map(c => `<td>${blank(r[c.key])}</td>`).join("")}
+        <td style="color:var(--danger,#c0392b);font-weight:600">${blank(r.total_out)}</td>
+        <td>${r.adjustment ? signed(r.adjustment) : ""}</td>
+        <td style="font-weight:700">${r.ending}</td>`;
+      const ncol = 6 + (brand ? 1 : 0) + s.in_cols.length + s.out_cols.length;
+      return `<h4 style="margin:14px 0 6px">${esc(s.title)}</h4>
+        <div class="table-wrap"><table><thead><tr><th>Location</th>${brand ? "<th>Brand</th>" : ""}<th>Product</th><th>Beginning</th>
+          ${s.in_cols.map(c => `<th>${esc(c.label)}</th>`).join("")}<th>Total In</th>
+          ${s.out_cols.map(c => `<th>${esc(c.label)}</th>`).join("")}<th>Total Out</th><th>Adjustment</th><th>Ending</th>
+        </tr></thead><tbody>
+        ${s.rows.length ? s.rows.map(r => `<tr><td>${esc(r.location_name)}</td>${brand ? `<td><b>${esc(r.brand)}</b></td>` : ""}
+            <td>${esc(r.product_name)}</td>${cells(r)}</tr>`).join("")
+          : `<tr><td colspan="${ncol}" style="color:var(--muted)">None.</td></tr>`}
+        <tr style="font-weight:700;background:var(--bg)"><td>TOTAL</td>${brand ? "<td></td>" : ""}<td></td>${cells(s.totals)}</tr>
+        </tbody></table></div>`;
+    };
+    const dep = d.deposits, dt = dep.totals, dash = v => v === null || v === undefined ? "—" : v;
+    const depRow = (label, r) => `<td style="font-weight:600">${dash(r.beginning)}</td><td>${blank(r.issued)}</td>
+      <td>${blank(r.returned)}</td><td style="font-weight:700">${dash(r.ending)}</td><td>${blank(r.walkin)}</td>`;
+    document.getElementById("invMoveOut").innerHTML = d.sections.map(section).join("") + `
+      <h4 style="margin:14px 0 6px">Tanks on Deposit (Sold With Tank)</h4>
+      <p style="color:var(--muted);font-size:12px;margin:0 0 6px">Cylinders that left with the customer (DEPOSIT sales) — no empty came back.
+        Customers with an account keep them on loan until returned (returns go back to Empty Cylinders as Deposit Returns).
+        Walk-in buyers keep the tank, so they are counted apart.
+        ${dep.company_wide ? "" : "<b>Beginning / Ending on loan are company-wide — choose All locations to see them.</b>"}</p>
+      <div class="table-wrap"><table><thead><tr><th>Product</th><th>Beginning (with customers)</th><th>Issued (with tank)</th>
+        <th>Returned</th><th>Ending (with customers)</th><th>Walk-in (tank sold)</th></tr></thead><tbody>
+        ${dep.rows.map(r => `<tr><td>${esc(r.product_name)}</td>${depRow("", r)}</tr>`).join("")}
+        <tr style="font-weight:700;background:var(--bg)"><td>TOTAL</td>${depRow("", dt)}</tr>
+      </tbody></table></div>`;
+  }
+  document.getElementById("runInvMove").addEventListener("click", runInvMove);
+  runInvMove();
 
   const swQs = () => {
     const qs = new URLSearchParams();

@@ -881,3 +881,71 @@ def customer_kg_xlsx_response(data, subtitle, filename):
     buf.seek(0)
     return send_file(buf, as_attachment=True, download_name=filename,
                      mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+
+# ---------------------------------------------------------------- multi-section reports
+# One report made of several tables (e.g. the Inventory Report: full, empty,
+# swapped, deposits). PDF: one heading + table per section. Excel: one sheet
+# per section.
+
+def sections_pdf_response(title, subtitle, tables, filename, notes=None):
+    """tables: list of (heading, headers, rows); a row starting with TOTAL is bolded."""
+    buf = io.BytesIO()
+    page_size = landscape(letter)
+    doc = SimpleDocTemplate(buf, pagesize=page_size, topMargin=36, bottomMargin=36, leftMargin=36, rightMargin=36)
+    flow = _header_flowables(title, subtitle)
+    styles = getSampleStyleSheet()
+    h3 = ParagraphStyle("SecGUFC", parent=styles["Heading3"], textColor=BLUE, spaceBefore=6)
+    cell = lambda c: "" if c is None else f"{c:,.2f}" if isinstance(c, float) else str(c)
+    for heading, headers, rows in tables:
+        flow.append(Paragraph(_xml_escape(heading), h3))
+        data = [list(headers)] + [[cell(c) for c in row] for row in rows]
+        total_row = bool(rows) and str(rows[-1][0]).strip().upper().startswith("TOTAL")
+        flow.append(_grid_table(data, None, page_size[0] - 72, font_size=7.5 if len(headers) > 10 else 8,
+                                total_row=total_row))
+        flow.append(Spacer(1, 12))
+    if notes:
+        note_style = ParagraphStyle("NoteGUFC", parent=styles["Normal"], textColor=colors.HexColor("#6b7785"),
+                                    fontSize=8)
+        for n in notes:
+            flow.append(Paragraph(_xml_escape(n), note_style))
+    doc.build(flow)
+    buf.seek(0)
+    return send_file(buf, as_attachment=True, download_name=filename, mimetype="application/pdf")
+
+
+def sections_xlsx_response(tables, filename, title=None):
+    wb = Workbook()
+    wb.remove(wb.active)
+    used = set()
+    for heading, headers, rows in tables:
+        name = re.sub(r"[\[\]:*?/\\]", "", heading)[:31] or "Sheet"
+        while name in used:
+            name = name[:28] + f"_{len(used)}"
+        used.add(name)
+        ws = wb.create_sheet(name)
+        start = 1
+        if title:
+            ws.append([title]); ws["A1"].font = Font(bold=True, size=12)
+            ws.append([heading]); ws["A2"].font = Font(bold=True, color="0B3D66")
+            ws.append([])
+            start = 4
+        ws.append(list(headers))
+        for c in ws[start]:
+            c.font = Font(bold=True, color="FFFFFF")
+            c.fill = PatternFill(start_color="0B3D66", end_color="0B3D66", fill_type="solid")
+        for row in rows:
+            ws.append(list(row))
+        if rows and str(rows[-1][0]).upper().startswith("TOTAL"):
+            for c in ws[ws.max_row]:
+                c.font = Font(bold=True)
+        for i, h in enumerate(headers, start=1):
+            col = ws.cell(row=start, column=i).column_letter
+            width = max([len(str(h))] + [len(str(r[i - 1])) for r in rows if r[i - 1] is not None]) + 2
+            ws.column_dimensions[col].width = min(max(width, 10), 40)
+        ws.freeze_panes = ws.cell(row=start + 1, column=1)
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    return send_file(buf, as_attachment=True, download_name=filename,
+                     mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")

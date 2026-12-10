@@ -32,6 +32,17 @@ model maps cleanly onto Postgres+Prisma if/when you want to migrate.
 
 ## What's new in this update
 
+- **Inventory Report with Beginning and Ending inventory.** In **Reports**, pick a date range (and a location, or
+  all). For each location and product it shows **Beginning**, what came in, what went out, **Adjustments** (+/-)
+  and **Ending**, in four sections:
+  - **Full Cylinders**: Stock In, Transfer In / Sold - Refill, Sold - Swap, Sold - With Tank (Deposit), Transfer Out.
+  - **Empty Cylinders (Solane)**: From Refill Sales, From A/S-POL Swaps, Deposit Returns, Transfer In / Dispatched Out.
+  - **Swapped Empties (Other Brands)**, per brand: From Swap Sales, Transfer In / Dispatched Out.
+  - **Tanks on Deposit (Sold With Tank)**: tanks with customers at the beginning, issued, returned, at the end
+    (company-wide, so shown for All locations), plus walk-in buyers who took the tank.
+
+  Sold is net of voided / edited sales. Ending up to today matches the Inventory page. Excel (one sheet per section)
+  and PDF. The old snapshot is now called **Stock on Hand**.
 - **Accounting / Admin can correct a driver's delivery record (residual).** When the Delivery Driver typed a
   wrong serial number, tare or gross weight, or missed / added a pull-out, **✎ Edit residual** in Generate Billing
   (or **✎ Edit** on the signed record) lets **Accounting** or the **System Administrator / Operation Head** fix it
