@@ -1125,18 +1125,51 @@ BOOKED_ORDER_ROUTER_ROLES = ("ADMIN", "OPERATION_HEAD", "MANAGER", "ORDER_TAKER"
 @app.get("/api/booked-orders")
 @roles_or_module_required(*BOOKED_ORDER_ROUTER_ROLES, module="booked_orders")
 def list_booked_orders():
+    """Booked orders, a page at a time (like Sales). ?q= searches the order #,
+    customer, phone, address, location, products and notes; ?status= filters;
+    ?from= / ?to= limit the date; ?order=oldest lists from the first order.
+    Without ?page= the whole list comes back as before."""
     u = session["user"]
     conn = get_db()
-    sql = """SELECT bo.*, c.name customer_name, l.name showroom_name, creator.name created_by_name
-              FROM booked_orders bo LEFT JOIN customers c ON c.id=bo.customer_id
+    base = """FROM booked_orders bo LEFT JOIN customers c ON c.id=bo.customer_id
               LEFT JOIN locations l ON l.id=bo.showroom_location_id
               LEFT JOIN users creator ON creator.id=bo.created_by WHERE 1=1"""
     params = []
     if u["role"] not in BOOKED_ORDER_ROUTER_ROLES:
-        sql += " AND bo.showroom_location_id=?"
+        base += " AND bo.showroom_location_id=?"
         params.append(u["location_id"])
-    sql += " ORDER BY bo.order_date DESC"
-    rows = conn.execute(sql, params).fetchall()
+    status = (request.args.get("status") or "").upper()
+    if status == "UNASSIGNED":
+        base += " AND bo.showroom_location_id IS NULL AND bo.status='PENDING'"
+    elif status in ("PENDING", "FULFILLED", "CANCELLED"):
+        base += " AND bo.status=?"; params.append(status)
+    q = (request.args.get("q") or "").strip()
+    if q:
+        like = f"%{q}%"
+        base += """ AND (bo.order_no LIKE ? OR COALESCE(c.name,'') LIKE ? OR COALESCE(c.account_no,'') LIKE ?
+                    OR COALESCE(bo.customer_name_freeform,'') LIKE ? OR COALESCE(bo.customer_phone,'') LIKE ?
+                    OR COALESCE(bo.delivery_address,'') LIKE ? OR COALESCE(l.name,'') LIKE ?
+                    OR COALESCE(bo.notes,'') LIKE ? OR COALESCE(creator.name,'') LIKE ?
+                    OR EXISTS (SELECT 1 FROM booked_order_items boi JOIN products p ON p.id=boi.product_id
+                               WHERE boi.order_id=bo.id AND p.name LIKE ?))"""
+        params += [like] * 10
+    for arg, op in (("from", ">="), ("to", "<=")):
+        v = request.args.get(arg)
+        if v:
+            base += f" AND date(bo.order_date) {op} date(?)"; params.append(v)
+    order = "ASC" if (request.args.get("order") or "").lower() == "oldest" else "DESC"
+    sql = ("SELECT bo.*, c.name customer_name, l.name showroom_name, creator.name created_by_name "
+           + base + f" ORDER BY bo.order_date {order}, bo.id {order}")
+    paged = request.args.get("page") is not None
+    if paged:
+        page_size = max(1, min(request.args.get("page_size", type=int) or 50, 500))
+        page = max(1, request.args.get("page", type=int) or 1)
+        total = conn.execute("SELECT COUNT(*) " + base, params).fetchone()[0]
+        counts = {r[0]: r[1] for r in conn.execute(
+            "SELECT bo.status, COUNT(*) " + base + " GROUP BY bo.status", params)}
+        rows = conn.execute(sql + " LIMIT ? OFFSET ?", params + [page_size, (page - 1) * page_size]).fetchall()
+    else:
+        rows = conn.execute(sql, params).fetchall()
     out = []
     for r in rows:
         items = conn.execute(
@@ -1145,7 +1178,10 @@ def list_booked_orders():
         ).fetchall()
         out.append({**dict(r), "items": [dict(i) for i in items]})
     conn.close()
-    return jsonify(out)
+    if not paged:
+        return jsonify(out)
+    return jsonify(rows=out, total=total, counts=counts, page=page, page_size=page_size,
+                   pages=max(1, -(-total // page_size)))
 
 
 @app.post("/api/booked-orders")
