@@ -32,6 +32,9 @@ model maps cleanly onto Postgres+Prisma if/when you want to migrate.
 
 ## What's new in this update
 
+- **Booked Orders: search, status filter and pages (like Sales).** Search by order #, customer, phone, address,
+  location, product or notes; filter by status (Pending, Pending - unassigned, Fulfilled, Cancelled) and date; choose
+  **Oldest first** to see orders from the very first one, with First / Prev / Next / Last buttons at the bottom.
 - **Inventory Report with Beginning and Ending inventory.** In **Reports**, pick a date range (and a location, or
   all). For each location and product it shows **Beginning**, what came in, what went out, **Adjustments** (+/-)
   and **Ending**, in four sections:

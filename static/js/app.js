@@ -4702,7 +4702,9 @@ async function renderKpi(c) {
 }
 
 // ================================================================== BOOKED ORDERS
+const bookedOrdersView = { q: "", from: "", to: "", status: "", order: "newest", page: 1, pageSize: 50 };
 async function renderBookedOrders(c) {
+  const ov = bookedOrdersView;
   const role = state.user.role;
   // Mirrors BOOKED_ORDER_ROUTER_ROLES on the server.
   const canCreate = ["ADMIN", "OPERATION_HEAD", "MANAGER", "ORDER_TAKER", "SUPERVISOR"].includes(role);
@@ -4718,7 +4720,35 @@ async function renderBookedOrders(c) {
       </div>
     </div>` : ""}
     <div style="margin-bottom:12px">${canCreate ? `<button class="btn green" id="newOrderBtn">+ Book Order</button>` : ""}</div>
-    <div id="ordTable">Loading...</div>`;
+    <div class="card" style="margin-bottom:12px">
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+        <input type="search" id="ordQ" placeholder="Search order #, customer, phone, address, location or product..." value="${esc(ov.q)}" style="flex:1;min-width:220px">
+        <label style="font-size:13px;color:var(--muted)">From</label><input type="date" id="ordFrom" value="${esc(ov.from)}">
+        <label style="font-size:13px;color:var(--muted)">to</label><input type="date" id="ordTo" value="${esc(ov.to)}">
+        <select id="ordStatus"><option value="">All statuses</option><option value="PENDING">Pending</option>
+          ${canAssign ? `<option value="UNASSIGNED">Pending - unassigned</option>` : ""}
+          <option value="FULFILLED">Fulfilled</option><option value="CANCELLED">Cancelled</option></select>
+        <select id="ordOrder"><option value="newest">Newest first</option><option value="oldest">Oldest first (from the first order)</option></select>
+        <select id="ordPageSize"><option>25</option><option>50</option><option>100</option><option>250</option></select>
+        <button class="btn small" id="ordClear" type="button">Clear</button>
+      </div>
+    </div>
+    <div id="ordSummary" style="font-size:13px;color:var(--muted);margin-bottom:8px"></div>
+    <div id="ordTable">Loading...</div>
+    <div id="ordPager" style="display:flex;gap:8px;align-items:center;justify-content:center;margin-top:10px;flex-wrap:wrap"></div>`;
+  document.getElementById("ordStatus").value = ov.status;
+  document.getElementById("ordOrder").value = ov.order;
+  document.getElementById("ordPageSize").value = String(ov.pageSize);
+  const reload = () => { ov.page = 1; load(); };
+  let qTimer;
+  document.getElementById("ordQ").addEventListener("input", (e) => { clearTimeout(qTimer); qTimer = setTimeout(() => { ov.q = e.target.value.trim(); reload(); }, 300); });
+  [["ordFrom", "from"], ["ordTo", "to"], ["ordStatus", "status"], ["ordOrder", "order"]].forEach(([id, k]) =>
+    document.getElementById(id).addEventListener("change", (e) => { ov[k] = e.target.value; reload(); }));
+  document.getElementById("ordPageSize").addEventListener("change", (e) => { ov.pageSize = parseInt(e.target.value) || 50; reload(); });
+  document.getElementById("ordClear").addEventListener("click", () => {
+    Object.assign(ov, { q: "", from: "", to: "", status: "", order: "newest", page: 1 });
+    renderBookedOrders(c);
+  });
   if (canCreate) {
     document.getElementById("copyLinkBtn").addEventListener("click", () => {
       navigator.clipboard.writeText(publicUrl).then(() => toast("Link copied", "success"));
@@ -4726,7 +4756,36 @@ async function renderBookedOrders(c) {
   }
   const statusColor = s => ({ PENDING: "warn", FULFILLED: "green", CANCELLED: "danger" }[s] || "gray");
   async function load() {
-    const rows = await api("/booked-orders");
+    const qs = new URLSearchParams({ page: ov.page, page_size: ov.pageSize, order: ov.order });
+    if (ov.q) qs.set("q", ov.q);
+    if (ov.from) qs.set("from", ov.from);
+    if (ov.to) qs.set("to", ov.to);
+    if (ov.status) qs.set("status", ov.status);
+    let data;
+    try { data = await api("/booked-orders?" + qs.toString()); } catch (e) { return; }
+    if (!document.getElementById("ordTable")) return;
+    const rows = data.rows;
+    const first = data.total ? (data.page - 1) * data.page_size + 1 : 0;
+    const cnt = data.counts || {};
+    document.getElementById("ordSummary").innerHTML = data.total
+      ? `Showing <b>${first}–${first + rows.length - 1}</b> of <b>${data.total}</b> order(s)${ov.q ? ` matching “${esc(ov.q)}”` : ""}
+         &middot; ${["PENDING", "FULFILLED", "CANCELLED"].filter(k => cnt[k]).map(k => `${cnt[k]} ${k.toLowerCase()}`).join(", ")}`
+      : "";
+    const pager = document.getElementById("ordPager");
+    pager.innerHTML = data.pages > 1 ? `
+      <button class="btn small" id="opFirst" ${data.page <= 1 ? "disabled" : ""}>&laquo; First</button>
+      <button class="btn small" id="opPrev" ${data.page <= 1 ? "disabled" : ""}>&lsaquo; Prev</button>
+      <span style="font-size:13px">Page <input type="number" id="opPage" min="1" max="${data.pages}" value="${data.page}" style="width:70px"> of ${data.pages}</span>
+      <button class="btn small" id="opNext" ${data.page >= data.pages ? "disabled" : ""}>Next &rsaquo;</button>
+      <button class="btn small" id="opLast" ${data.page >= data.pages ? "disabled" : ""}>Last &raquo;</button>` : "";
+    if (data.pages > 1) {
+      const go = (p) => { ov.page = Math.min(Math.max(1, p), data.pages); load(); };
+      document.getElementById("opFirst").onclick = () => go(1);
+      document.getElementById("opPrev").onclick = () => go(data.page - 1);
+      document.getElementById("opNext").onclick = () => go(data.page + 1);
+      document.getElementById("opLast").onclick = () => go(data.pages);
+      document.getElementById("opPage").onchange = (e) => go(parseInt(e.target.value) || 1);
+    }
     document.getElementById("ordTable").innerHTML = `<div class="table-wrap"><table><thead><tr>
       <th>Order #</th><th>Date</th><th>Customer</th><th>Source</th><th>Location</th><th>Items</th><th>Booked By</th><th>Status</th><th></th>
     </tr></thead><tbody>
@@ -4746,7 +4805,7 @@ async function renderBookedOrders(c) {
               : `<button class="btn small green" onclick="updateOrderStatus(${o.id}, 'FULFILLED')">Fulfill</button>
                  <button class="btn small danger" onclick="updateOrderStatus(${o.id}, 'CANCELLED')">Cancel</button>`) : ""}
         </td>
-      </tr>`).join("") : `<tr><td colspan="9" style="color:var(--muted)">No booked orders${isAttendant ? " for your location" : ""} yet.</td></tr>`}
+      </tr>`).join("") : `<tr><td colspan="9" style="color:var(--muted)">${ov.q || ov.status || ov.from || ov.to ? "No booked orders match these filters." : `No booked orders${isAttendant ? " for your location" : ""} yet.`}</td></tr>`}
     </tbody></table></div>`;
   }
   window.updateOrderStatus = async (id, status) => {
