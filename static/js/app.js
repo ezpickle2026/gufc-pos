@@ -5024,11 +5024,38 @@ async function renderCommercialDeliveries(c) {
   // Who may type their own price per kg on a DR billing (others use the product's default).
   const canRate = ["ADMIN", "OPERATION_HEAD", "MANAGER", "ACCOUNTING"].includes(role);
   const typeBadge = t => ({ WIWO: "blue", DR: "green" }[t] || "warn");
-  c.innerHTML = `<div style="margin-bottom:12px">${canCreate ? `<button class="btn green" id="newDeliveryBtn">+ New Commercial Billing</button>` : ""}</div>
-    <div id="cdTable">Loading...</div>`;
+  c.innerHTML = `<div style="margin-bottom:12px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+      ${canCreate ? `<button class="btn green" id="newDeliveryBtn">+ New Commercial Billing</button>` : ""}
+      <input type="search" id="cdSearch" placeholder="Search delivery #, customer, account #, sale #, DR #, date..." style="flex:1;min-width:220px;max-width:420px">
+      <select id="cdStatus" style="width:auto"><option value="">All statuses</option>
+        ${["DELIVERED", "PICKED_UP", "BILLED", "CANCELLED"].map(s => `<option>${s}</option>`).join("")}</select>
+      <select id="cdType" style="width:auto"><option value="">All types</option>
+        ${["DR", "READING", "WIWO"].map(s => `<option>${s}</option>`).join("")}</select>
+    </div>
+    <div id="cdTable">Loading...</div>
+    <div id="cdCount" style="font-size:12.5px;color:var(--muted);margin-top:6px"></div>`;
+  let allRows = [];
   const statusColor = s => ({ DELIVERED: "warn", PICKED_UP: "blue", BILLED: "green", CANCELLED: "danger" }[s] || "gray");
   async function load() {
-    const rows = await api("/commercial-deliveries");
+    allRows = await api("/commercial-deliveries");
+    applyFilter();
+  }
+  function applyFilter() {
+    const q = document.getElementById("cdSearch").value.trim().toLowerCase();
+    const st = document.getElementById("cdStatus").value;
+    const ty = document.getElementById("cdType").value;
+    const terms = q.split(/\s+/).filter(Boolean);
+    const rows = allRows.filter(d => {
+      if (st && d.status !== st) return false;
+      if (ty && d.billing_type !== ty) return false;
+      if (!terms.length) return true;
+      const hay = [d.delivery_no, d.delivery_date, d.customer_name, d.account_no, d.location_name, d.product_name,
+        d.billing_type, d.status, d.source_sale_no, d.source_dr_no, d.dr_ref, d.meter_label, d.created_by_name,
+        d.billed_amount, d.invoice_no].map(v => String(v ?? "")).join(" ").toLowerCase();
+      return terms.every(t => hay.includes(t));
+    });
+    const billedTotal = rows.reduce((a, d) => a + (d.status === "BILLED" ? (d.billed_amount || 0) : 0), 0);
+    document.getElementById("cdCount").textContent = `${rows.length} of ${allRows.length} shown · billed total ${money(billedTotal)}`;
     document.getElementById("cdTable").innerHTML = `<div class="table-wrap"><table><thead><tr>
       <th>Delivery #</th><th>Date</th><th>Customer</th><th>Location</th><th>Type</th><th>Product</th>
       <th>Detail</th><th>Consumed</th><th>Billed</th><th>Status</th><th></th>
@@ -5054,9 +5081,12 @@ async function renderCommercialDeliveries(c) {
           ${d.status === 'PICKED_UP' && canBill ? `<button class="btn small green" onclick="openBillDelivery(${d.id}, ${d.total_consumption_weight})">Generate Invoice</button>` : ""}
           ${d.status !== 'BILLED' && d.status !== 'CANCELLED' && canCreate ? `<button class="btn small danger" onclick="cancelCommercialDelivery(${d.id})">Cancel</button>` : ""}
         </td>
-      </tr>`).join("") : `<tr><td colspan="11" style="color:var(--muted)">No commercial billing records yet.</td></tr>`}
+      </tr>`).join("") : `<tr><td colspan="11" style="color:var(--muted)">${allRows.length ? "No billing records match your search." : "No commercial billing records yet."}</td></tr>`}
     </tbody></table></div>`;
   }
+  document.getElementById("cdSearch").addEventListener("input", applyFilter);
+  document.getElementById("cdStatus").addEventListener("change", applyFilter);
+  document.getElementById("cdType").addEventListener("change", applyFilter);
 
   if (canCreate) {
     document.getElementById("newDeliveryBtn").addEventListener("click", async () => {
