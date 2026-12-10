@@ -12,7 +12,7 @@ from flask import Flask, request, jsonify, session, send_from_directory, Respons
 from werkzeug.security import generate_password_hash, check_password_hash
 
 from db import get_db, init_db, close_request_connections, ADMIN_LIKE_ROLES
-from reports import (xlsx_response, pdf_table_response, soa_pdf_response, commercial_billing_pdf, eod_pdf_response,
+from reports import (xlsx_response, pdf_table_response, sections_pdf_response, sections_xlsx_response, soa_pdf_response, commercial_billing_pdf, eod_pdf_response,
                      eod_xlsx_response, swapped_pdf_response, swapped_xlsx_response,
                      customer_growth_pdf_response, customer_growth_xlsx_response,
                      customer_kg_pdf_response, customer_kg_xlsx_response)
@@ -3677,7 +3677,7 @@ def void_sale(sale_id):
     void_ref = f"VOID-{sale['sale_no']}"
     for it in items:
         adjust_inventory(conn, sale["location_id"], it["product_id"], it["qty"], "ADJUSTMENT",
-                          void_ref, notes="Reversal of voided sale", allow_negative=True)
+                          void_ref, notes=f"Reversal of voided sale [{it['sale_mode']}]", allow_negative=True)
         if it["sale_mode"] == "REFILL":
             # The refill sale took in an empty in exchange — take it back out.
             # Allowed to go below zero (like the full-stock reversal above) in
@@ -3715,7 +3715,7 @@ SALE_EDIT_ROLES = ("ADMIN", "OPERATION_HEAD")
 
 def _reverse_sale_line_stock(conn, sale, it, ref, customer_id):
     adjust_inventory(conn, sale["location_id"], it["product_id"], it["qty"], "ADJUSTMENT", ref,
-                     notes=f"Sale edit: old line reversed ({sale['sale_no']})", allow_negative=True)
+                     notes=f"Sale edit: old line reversed ({sale['sale_no']}) [{it['sale_mode']}]", allow_negative=True)
     if it["sale_mode"] == "REFILL":
         remove_empty_cylinders(conn, sale["location_id"], it["product_id"], it["qty"], "SALE EDIT", ref,
                                notes=f"Sale edit {sale['sale_no']}: old refill line reversed", allow_negative=True)
@@ -4824,85 +4824,255 @@ def export_inventory_report():
 
 
 # ---------------------------------------------------------------- inventory movement report
-# Beginning and ending stock of full cylinders per location / product for a
-# date range, with what came in (stock in, transfers in) and what went out
-# (sales, transfers out) in between. Both balances are worked back from the
-# count on hand now, so the Ending of a range up to today always matches the
-# Inventory page, even if older movement history is incomplete.
+# Beginning and ending stock for a date range, with what came in and what went
+# out in between, for full cylinders, our own (Solane) empties and other-brand
+# (swapped) empties, plus the tanks out with customers on deposit. Every
+# balance is worked back from the count on hand now, so the Ending of a range
+# up to today always matches the Inventory page, even if older movement
+# history is incomplete.
 
-INV_REPORT_COLS = ("stock_in", "transfer_in", "sold", "transfer_out", "adjustment")
+SALE_MODES = ("REFILL", "SWAP", "DEPOSIT")
+_MODE_RE = re.compile(r"[\[(](REFILL|DEPOSIT|SWAP)\b")
+
+INV_SECTIONS = {
+    "full": {
+        "title": "Full Cylinders",
+        "in": [("stock_in", "Stock In"), ("transfer_in", "Transfer In")],
+        "out": [("sold_refill", "Sold - Refill"), ("sold_swap", "Sold - Swap"),
+                ("sold_deposit", "Sold - With Tank (Deposit)"), ("transfer_out", "Transfer Out")],
+    },
+    "empty": {
+        "title": "Empty Cylinders (Solane)",
+        "in": [("from_refill", "From Refill Sales"), ("from_swap", "From A/S-POL Swaps"),
+               ("deposit_return", "Deposit Returns"), ("transfer_in", "Transfer In")],
+        "out": [("transfer_out", "Dispatched Out")],
+    },
+    "swapped": {
+        "title": "Swapped Empties (Other Brands)",
+        "in": [("from_swap", "From Swap Sales"), ("transfer_in", "Transfer In")],
+        "out": [("transfer_out", "Dispatched Out")],
+    },
+}
 
 
-def _inv_movement_bucket(mtype, reference, qty):
-    """Which report column a movement counts in, and the amount (columns are
-    positive numbers; 'adjustment' keeps its sign)."""
+def _sale_ref(reference):
     ref = reference or ""
-    if mtype == "INBOUND":
-        return "stock_in", qty
-    if mtype == "TRANSFER IN":
-        return "transfer_in", qty
-    if mtype == "SALE":
-        return "sold", -qty
-    if mtype == "ADJUSTMENT" and (ref.startswith("VOID-") or ref.startswith("EDIT-")):
-        return "sold", -qty  # voided / edited sale puts stock back: lowers Sold
-    if mtype == "TRANSFER OUT":
-        return "transfer_out", -qty
-    if mtype.startswith("DISPATCH"):  # dispatch edited / cancelled
-        # Put back at the origin lowers Transfer Out; taken back from the
-        # destination lowers Transfer In.
-        return ("transfer_out", -qty) if qty > 0 else ("transfer_in", qty)
-    return "adjustment", qty
+    for p in ("VOID-", "EDIT-"):
+        if ref.startswith(p):
+            return ref[len(p):]
+    return ref
 
 
-def _inventory_movement_report(conn, date_from, date_to, location_id=None):
+class _SaleLookup:
+    """Sale lines by sale number, fetched once each, to tell which mode
+    (refill / swap / with tank) a full-cylinder movement belongs to when its
+    notes don't say."""
+    def __init__(self, conn):
+        self.conn, self.cache = conn, {}
+
+    def get(self, sale_no):
+        if sale_no not in self.cache:
+            s = self.conn.execute("SELECT id, customer_id FROM sales WHERE sale_no=?", (sale_no,)).fetchone()
+            lines = self.conn.execute("SELECT product_id, qty, sale_mode FROM sale_items WHERE sale_id=?",
+                                      (s["id"],)).fetchall() if s else []
+            self.cache[sale_no] = (s["customer_id"] if s else None, [dict(x) for x in lines])
+        return self.cache[sale_no]
+
+    def mode(self, m):
+        hit = _MODE_RE.search(m["notes"] or "")
+        if hit:
+            return hit.group(1)
+        _, lines = self.get(_sale_ref(m["reference"]))
+        lines = [x for x in lines if x["product_id"] == m["product_id"]]
+        modes = {x["sale_mode"] for x in lines}
+        if len(modes) == 1:
+            return modes.pop()
+        same_qty = [x for x in lines if x["qty"] == abs(m["qty_change"])]
+        return same_qty[0]["sale_mode"] if same_qty else "REFILL"
+
+
+def _bucket_full(m, sales):
+    t, q, ref = m["type"], m["qty_change"], m["reference"] or ""
+    if t == "INBOUND":
+        return "stock_in", q
+    if t == "TRANSFER IN":
+        return "transfer_in", q
+    if t == "SALE" or (t == "ADJUSTMENT" and (ref.startswith("VOID-") or ref.startswith("EDIT-"))):
+        # A voided / edited sale puts stock back: lowers that mode's Sold.
+        return "sold_" + sales.mode(m).lower(), -q
+    if t == "TRANSFER OUT":
+        return "transfer_out", -q
+    if t.startswith("DISPATCH"):  # dispatch edited / cancelled
+        return ("transfer_out", -q) if q > 0 else ("transfer_in", q)
+    return "adjustment", q
+
+
+def _bucket_empty(m, sales):
+    t, q, notes = m["type"], m["qty_change"], (m["notes"] or "").lower()
+    if t == "REFILL SALE":
+        return "from_refill", q
+    if t == "SWAP SALE":
+        return "from_swap", q
+    if t in ("VOID REVERSAL", "SALE EDIT"):
+        refill = "refill" in notes or "empty returned on edited" in notes
+        return ("from_refill" if refill else "from_swap"), q
+    if t == "DEPOSIT RETURN":
+        return "deposit_return", q
+    if t == "DISPATCH IN":
+        return "transfer_in", q
+    if t == "DISPATCH OUT":
+        return "transfer_out", -q
+    if t.startswith("DISPATCH"):
+        return ("transfer_out", -q) if q > 0 else ("transfer_in", q)
+    return "adjustment", q
+
+
+def _bucket_swapped(m, sales):
+    t, q = m["type"], m["qty_change"]
+    if t in ("SWAP SALE", "VOID REVERSAL", "SALE EDIT"):
+        return "from_swap", q
+    if t == "DISPATCH IN":
+        return "transfer_in", q
+    if t == "DISPATCH OUT":
+        return "transfer_out", -q
+    if t.startswith("DISPATCH"):
+        return ("transfer_out", -q) if q > 0 else ("transfer_in", q)
+    return "adjustment", q
+
+
+def _stock_section(conn, key, date_from, date_to, location_id, sales):
+    sec = INV_SECTIONS[key]
+    cols = [c for c, _ in sec["in"]] + [c for c, _ in sec["out"]] + ["adjustment"]
     tz = f"'{APP_TZ_OFFSET_HOURS:+g} hours'"
-    loc_sql, loc_params = ("", [])
-    if location_id:
-        loc_sql, loc_params = (" AND l.id=?", [location_id])
-    items = conn.execute(
-        f"""SELECT l.id location_id, l.name location_name, p.id product_id, p.sku, p.name product_name,
-                   COALESCE(i.quantity, 0) on_hand,
-                   (p.active=1 AND l.status='ACTIVE') active
-            FROM locations l CROSS JOIN products p
-            LEFT JOIN inventory i ON i.location_id=l.id AND i.product_id=p.id
-            WHERE 1=1{loc_sql}
-            ORDER BY l.name, p.name""", loc_params).fetchall()
-    rows = {(r["location_id"], r["product_id"]): {
-        **dict(r), "after": 0, **{k: 0 for k in INV_REPORT_COLS}} for r in items}
+    loc = " AND l.id=?" if location_id else ""
+    lp = [location_id] if location_id else []
+    if key == "swapped":
+        mtable, bucket = "swapped_empty_movements", _bucket_swapped
+        brand_sql = "m.brand"
+        items = conn.execute(
+            f"""SELECT k.location_id, l.name location_name, k.product_id, p.sku, p.name product_name, k.brand,
+                       COALESCE(s.quantity, 0) on_hand, 0 active
+                FROM (SELECT location_id, product_id, brand FROM swapped_empty_inventory
+                      UNION SELECT location_id, product_id, brand FROM swapped_empty_movements) k
+                JOIN locations l ON l.id=k.location_id JOIN products p ON p.id=k.product_id
+                LEFT JOIN swapped_empty_inventory s ON s.location_id=k.location_id
+                     AND s.product_id=k.product_id AND s.brand=k.brand
+                WHERE 1=1{loc} ORDER BY l.name, k.brand, p.name""", lp).fetchall()
+    else:
+        mtable, itable = (("inventory_movements", "inventory") if key == "full"
+                          else ("empty_cylinder_movements", "empty_cylinder_inventory"))
+        bucket = _bucket_full if key == "full" else _bucket_empty
+        brand_sql = "NULL"
+        items = conn.execute(
+            f"""SELECT l.id location_id, l.name location_name, p.id product_id, p.sku, p.name product_name,
+                       NULL brand, COALESCE(i.quantity, 0) on_hand, (p.active=1 AND l.status='ACTIVE') active
+                FROM locations l CROSS JOIN products p
+                LEFT JOIN {itable} i ON i.location_id=l.id AND i.product_id=p.id
+                WHERE 1=1{loc} ORDER BY l.name, p.name""", lp).fetchall()
+    rows = {(r["location_id"], r["product_id"], r["brand"]): {**dict(r), "after": 0, **{c: 0 for c in cols}}
+            for r in items}
 
-    mv_sql = f"""SELECT location_id, product_id, type, reference, qty_change, date(ts, {tz}) d
-                 FROM inventory_movements WHERE date(ts, {tz}) >= date(?)"""
-    mv_params = [date_from]
+    mv_sql = f"""SELECT m.location_id, m.product_id, {brand_sql} brand, m.type, m.reference, m.notes,
+                        m.qty_change, date(m.ts, {tz}) d
+                 FROM {mtable} m WHERE date(m.ts, {tz}) >= date(?)"""
+    mp = [date_from]
     if location_id:
-        mv_sql += " AND location_id=?"; mv_params.append(location_id)
-    for m in conn.execute(mv_sql, mv_params).fetchall():
-        r = rows.get((m["location_id"], m["product_id"]))
+        mv_sql += " AND m.location_id=?"; mp.append(location_id)
+    for m in conn.execute(mv_sql, mp).fetchall():
+        r = rows.get((m["location_id"], m["product_id"], m["brand"]))
         if r is None:
             continue
         if m["d"] > date_to:
             r["after"] += m["qty_change"]
             continue
-        col, amt = _inv_movement_bucket(m["type"], m["reference"], m["qty_change"])
+        col, amt = bucket(m, sales)
         r[col] += amt
 
+    ins, outs = [c for c, _ in sec["in"]], [c for c, _ in sec["out"]]
     out = []
     for r in rows.values():
+        total_in, total_out = sum(r[c] for c in ins), sum(r[c] for c in outs)
         ending = r["on_hand"] - r["after"]
-        net = r["stock_in"] + r["transfer_in"] - r["sold"] - r["transfer_out"] + r["adjustment"]
-        beginning = ending - net
-        moved = any(r[k] for k in INV_REPORT_COLS)
-        if not (r["active"] or moved or beginning or ending):
+        beginning = ending - (total_in - total_out + r["adjustment"])
+        if not (r["active"] or any(r[c] for c in cols) or beginning or ending):
             continue
-        out.append({
-            "location_name": r["location_name"], "sku": r["sku"], "product_name": r["product_name"],
-            "beginning": beginning, **{k: r[k] for k in INV_REPORT_COLS},
-            "total_in": r["stock_in"] + r["transfer_in"],
-            "total_out": r["sold"] + r["transfer_out"],
-            "ending": ending,
-        })
-    totals = {k: sum(x[k] for x in out)
-              for k in ("beginning", "total_in", "total_out", "ending") + INV_REPORT_COLS}
-    return out, totals
+        out.append({"location_name": r["location_name"], "sku": r["sku"], "product_name": r["product_name"],
+                    "brand": r["brand"], "beginning": beginning, **{c: r[c] for c in cols},
+                    "total_in": total_in, "total_out": total_out, "ending": ending})
+    num = ["beginning", "total_in", "total_out", "ending"] + cols
+    return {"key": key, "title": sec["title"],
+            "in_cols": [{"key": c, "label": l} for c, l in sec["in"]],
+            "out_cols": [{"key": c, "label": l} for c, l in sec["out"]],
+            "rows": out, "totals": {c: sum(x[c] for x in out) for c in num}}
+
+
+def _deposit_section(conn, date_from, date_to, location_id, sales):
+    """Tanks sold with the cylinder (DEPOSIT sales). For customers with an
+    account the tank is tracked as on loan until returned; walk-in buyers
+    keep theirs and are counted apart. On-loan balances are company-wide
+    (a customer's tanks aren't tied to a location), so they show only when
+    the report covers all locations."""
+    tz = f"'{APP_TZ_OFFSET_HOURS:+g} hours'"
+    prods = conn.execute("SELECT id, sku, name, active FROM products ORDER BY name").fetchall()
+    on_loan = {r["product_id"]: r["q"] for r in conn.execute(
+        "SELECT product_id, SUM(qty_on_loan) q FROM cylinder_deposits GROUP BY product_id")}
+    rows = {p["id"]: {"sku": p["sku"], "product_name": p["name"], "active": p["active"],
+                      "issued": 0, "walkin": 0, "returned": 0, "after": 0} for p in prods}
+
+    def scan(sql, params, fn):
+        if location_id:
+            sql += " AND m.location_id=?"; params = params + [location_id]
+        for m in conn.execute(sql, params).fetchall():
+            if m["product_id"] in rows:
+                fn(m, rows[m["product_id"]], m["d"] > date_to)
+
+    def on_full(m, r, after):
+        ref = m["reference"] or ""
+        if not (m["type"] == "SALE" or (m["type"] == "ADJUSTMENT" and ref[:5] in ("VOID-", "EDIT-"))):
+            return
+        if sales.mode(m) != "DEPOSIT":
+            return
+        customer_id, _ = sales.get(_sale_ref(ref))
+        q = -m["qty_change"]
+        if after:
+            if customer_id:
+                r["after"] += q
+        elif customer_id:
+            r["issued"] += q
+        else:
+            r["walkin"] += q
+
+    def on_return(m, r, after):
+        if after:
+            r["after"] -= m["qty_change"]
+        else:
+            r["returned"] += m["qty_change"]
+
+    scan(f"""SELECT m.product_id, m.type, m.reference, m.notes, m.qty_change, date(m.ts, {tz}) d
+             FROM inventory_movements m WHERE date(m.ts, {tz}) >= date(?)
+             AND m.type IN ('SALE', 'ADJUSTMENT')""", [date_from], on_full)
+    scan(f"""SELECT m.product_id, m.qty_change, date(m.ts, {tz}) d FROM empty_cylinder_movements m
+             WHERE m.type='DEPOSIT RETURN' AND date(m.ts, {tz}) >= date(?)""", [date_from], on_return)
+
+    out = []
+    for pid, r in rows.items():
+        ending = None if location_id else (on_loan.get(pid) or 0) - r["after"]
+        beginning = None if location_id else ending - r["issued"] + r["returned"]
+        if not (r["active"] or r["issued"] or r["walkin"] or r["returned"] or beginning or ending):
+            continue
+        out.append({"sku": r["sku"], "product_name": r["product_name"], "beginning": beginning,
+                    "issued": r["issued"], "returned": r["returned"], "ending": ending, "walkin": r["walkin"]})
+    totals = {k: (None if location_id and k in ("beginning", "ending") else sum(x[k] or 0 for x in out))
+              for k in ("beginning", "issued", "returned", "ending", "walkin")}
+    return {"rows": out, "totals": totals, "company_wide": not location_id}
+
+
+def _inventory_movement_report(conn, date_from, date_to, location_id=None):
+    sales = _SaleLookup(conn)
+    return {
+        "sections": [_stock_section(conn, k, date_from, date_to, location_id, sales) for k in INV_SECTIONS],
+        "deposits": _deposit_section(conn, date_from, date_to, location_id, sales),
+    }
 
 
 def _inv_report_args():
@@ -4925,9 +5095,36 @@ def report_inventory_movement():
     if not args:
         return jsonify(error="Dates must be YYYY-MM-DD"), 400
     conn = get_db()
-    rows, totals = _inventory_movement_report(conn, *args)
+    data = _inventory_movement_report(conn, *args)
     conn.close()
-    return jsonify(rows=rows, totals=totals, date_from=args[0], date_to=args[1])
+    return jsonify(**data, date_from=args[0], date_to=args[1])
+
+
+def _inv_export_tables(data):
+    """(heading, headers, rows) per section, for the Excel / PDF export."""
+    tables = []
+    for s in data["sections"]:
+        brand = s["key"] == "swapped"
+        cols = ([c["key"] for c in s["in_cols"]] + ["total_in"] + [c["key"] for c in s["out_cols"]]
+                + ["total_out", "adjustment"])
+        heads = ([c["label"] for c in s["in_cols"]] + ["Total In"] + [c["label"] for c in s["out_cols"]]
+                 + ["Total Out", "Adjustment (+/-)"])
+        headers = ["Location"] + (["Brand"] if brand else []) + ["Product", "Beginning"] + heads + ["Ending"]
+        rows = [(r["location_name"], *([r["brand"]] if brand else []), r["product_name"], r["beginning"],
+                 *(r[c] for c in cols), r["ending"]) for r in s["rows"]]
+        t = s["totals"]
+        rows.append(("TOTAL", *([""] if brand else []), "", t["beginning"], *(t[c] for c in cols), t["ending"]))
+        tables.append((s["title"], headers, rows))
+    d = data["deposits"]
+    dash = lambda v: "—" if v is None else v
+    rows = [(r["product_name"], dash(r["beginning"]), r["issued"], r["returned"], dash(r["ending"]), r["walkin"])
+            for r in d["rows"]]
+    t = d["totals"]
+    rows.append(("TOTAL", dash(t["beginning"]), t["issued"], t["returned"], dash(t["ending"]), t["walkin"]))
+    tables.append(("Tanks on Deposit (Sold With Tank)",
+                   ["Product", "Beginning (with customers)", "Issued (with tank)", "Returned",
+                    "Ending (with customers)", "Walk-in (tank sold)"], rows))
+    return tables
 
 
 @app.get("/api/reports/inventory-movement/export")
@@ -4938,23 +5135,20 @@ def export_inventory_movement():
         return jsonify(error="Dates must be YYYY-MM-DD"), 400
     date_from, date_to, location_id = args
     conn = get_db()
-    rows, t = _inventory_movement_report(conn, *args)
+    data = _inventory_movement_report(conn, *args)
     loc = conn.execute("SELECT name FROM locations WHERE id=?", (location_id,)).fetchone() if location_id else None
     conn.close()
-    headers = ["Location", "SKU", "Product", "Beginning", "Stock In", "Transfer In", "Total In",
-               "Sold", "Transfer Out", "Total Out", "Adjustment (+/-)", "Ending"]
-    keys = ("beginning", "stock_in", "transfer_in", "total_in", "sold", "transfer_out", "total_out",
-            "adjustment", "ending")
-    data = [(r["location_name"], r["sku"] or "", r["product_name"], *(r[k] for k in keys)) for r in rows]
-    data.append(("TOTAL", "", "", *(t[k] for k in keys)))
     period = date_from if date_from == date_to else f"{date_from} to {date_to}"
     subtitle = f"{period} — {loc['name'] if loc else 'All locations'}"
     stamp = f"{date_from}_{date_to}"
+    tables = _inv_export_tables(data)
+    notes = ["Sold is net of voided / edited sales.",
+             "Tanks on deposit: Beginning / Ending are company-wide and show only for All locations."
+             if location_id else "Tanks on deposit: Walk-in buyers keep the tank, so they aren't tracked as on loan."]
     if request.args.get("format") == "pdf":
-        return pdf_table_response("Inventory Report (Beginning / Ending)", headers, data,
-                                  f"inventory-movement-{stamp}.pdf", subtitle=subtitle, landscape_mode=True,
-                                  col_widths=[80, 50, 110, 50, 48, 50, 46, 44, 52, 48, 62, 50])
-    return xlsx_response(headers, data, f"inventory-movement-{stamp}.xlsx", "Inventory Report")
+        return sections_pdf_response("Inventory Report (Beginning / Ending)", subtitle, tables,
+                                     f"inventory-report-{stamp}.pdf", notes=notes)
+    return sections_xlsx_response(tables, f"inventory-report-{stamp}.xlsx", title=f"Inventory Report — {subtitle}")
 
 
 @app.get("/api/reports/receivables/export")
