@@ -4823,6 +4823,140 @@ def export_inventory_report():
     return xlsx_response(headers, data, f"inventory-report-{stamp}.xlsx", "Inventory Report")
 
 
+# ---------------------------------------------------------------- inventory movement report
+# Beginning and ending stock of full cylinders per location / product for a
+# date range, with what came in (stock in, transfers in) and what went out
+# (sales, transfers out) in between. Both balances are worked back from the
+# count on hand now, so the Ending of a range up to today always matches the
+# Inventory page, even if older movement history is incomplete.
+
+INV_REPORT_COLS = ("stock_in", "transfer_in", "sold", "transfer_out", "adjustment")
+
+
+def _inv_movement_bucket(mtype, reference, qty):
+    """Which report column a movement counts in, and the amount (columns are
+    positive numbers; 'adjustment' keeps its sign)."""
+    ref = reference or ""
+    if mtype == "INBOUND":
+        return "stock_in", qty
+    if mtype == "TRANSFER IN":
+        return "transfer_in", qty
+    if mtype == "SALE":
+        return "sold", -qty
+    if mtype == "ADJUSTMENT" and (ref.startswith("VOID-") or ref.startswith("EDIT-")):
+        return "sold", -qty  # voided / edited sale puts stock back: lowers Sold
+    if mtype == "TRANSFER OUT":
+        return "transfer_out", -qty
+    if mtype.startswith("DISPATCH"):  # dispatch edited / cancelled
+        # Put back at the origin lowers Transfer Out; taken back from the
+        # destination lowers Transfer In.
+        return ("transfer_out", -qty) if qty > 0 else ("transfer_in", qty)
+    return "adjustment", qty
+
+
+def _inventory_movement_report(conn, date_from, date_to, location_id=None):
+    tz = f"'{APP_TZ_OFFSET_HOURS:+g} hours'"
+    loc_sql, loc_params = ("", [])
+    if location_id:
+        loc_sql, loc_params = (" AND l.id=?", [location_id])
+    items = conn.execute(
+        f"""SELECT l.id location_id, l.name location_name, p.id product_id, p.sku, p.name product_name,
+                   COALESCE(i.quantity, 0) on_hand,
+                   (p.active=1 AND l.status='ACTIVE') active
+            FROM locations l CROSS JOIN products p
+            LEFT JOIN inventory i ON i.location_id=l.id AND i.product_id=p.id
+            WHERE 1=1{loc_sql}
+            ORDER BY l.name, p.name""", loc_params).fetchall()
+    rows = {(r["location_id"], r["product_id"]): {
+        **dict(r), "after": 0, **{k: 0 for k in INV_REPORT_COLS}} for r in items}
+
+    mv_sql = f"""SELECT location_id, product_id, type, reference, qty_change, date(ts, {tz}) d
+                 FROM inventory_movements WHERE date(ts, {tz}) >= date(?)"""
+    mv_params = [date_from]
+    if location_id:
+        mv_sql += " AND location_id=?"; mv_params.append(location_id)
+    for m in conn.execute(mv_sql, mv_params).fetchall():
+        r = rows.get((m["location_id"], m["product_id"]))
+        if r is None:
+            continue
+        if m["d"] > date_to:
+            r["after"] += m["qty_change"]
+            continue
+        col, amt = _inv_movement_bucket(m["type"], m["reference"], m["qty_change"])
+        r[col] += amt
+
+    out = []
+    for r in rows.values():
+        ending = r["on_hand"] - r["after"]
+        net = r["stock_in"] + r["transfer_in"] - r["sold"] - r["transfer_out"] + r["adjustment"]
+        beginning = ending - net
+        moved = any(r[k] for k in INV_REPORT_COLS)
+        if not (r["active"] or moved or beginning or ending):
+            continue
+        out.append({
+            "location_name": r["location_name"], "sku": r["sku"], "product_name": r["product_name"],
+            "beginning": beginning, **{k: r[k] for k in INV_REPORT_COLS},
+            "total_in": r["stock_in"] + r["transfer_in"],
+            "total_out": r["sold"] + r["transfer_out"],
+            "ending": ending,
+        })
+    totals = {k: sum(x[k] for x in out)
+              for k in ("beginning", "total_in", "total_out", "ending") + INV_REPORT_COLS}
+    return out, totals
+
+
+def _inv_report_args():
+    today = (datetime.now(timezone.utc) + timedelta(hours=APP_TZ_OFFSET_HOURS)).date().isoformat()
+    date_from = request.args.get("from") or today
+    date_to = request.args.get("to") or date_from
+    try:
+        datetime.strptime(date_from, "%Y-%m-%d"); datetime.strptime(date_to, "%Y-%m-%d")
+    except ValueError:
+        return None
+    if date_to < date_from:
+        date_from, date_to = date_to, date_from
+    return date_from, date_to, request.args.get("location_id", type=int)
+
+
+@app.get("/api/reports/inventory-movement")
+@login_required
+def report_inventory_movement():
+    args = _inv_report_args()
+    if not args:
+        return jsonify(error="Dates must be YYYY-MM-DD"), 400
+    conn = get_db()
+    rows, totals = _inventory_movement_report(conn, *args)
+    conn.close()
+    return jsonify(rows=rows, totals=totals, date_from=args[0], date_to=args[1])
+
+
+@app.get("/api/reports/inventory-movement/export")
+@roles_or_module_required("ADMIN", "MANAGER", module="reports")
+def export_inventory_movement():
+    args = _inv_report_args()
+    if not args:
+        return jsonify(error="Dates must be YYYY-MM-DD"), 400
+    date_from, date_to, location_id = args
+    conn = get_db()
+    rows, t = _inventory_movement_report(conn, *args)
+    loc = conn.execute("SELECT name FROM locations WHERE id=?", (location_id,)).fetchone() if location_id else None
+    conn.close()
+    headers = ["Location", "SKU", "Product", "Beginning", "Stock In", "Transfer In", "Total In",
+               "Sold", "Transfer Out", "Total Out", "Adjustment (+/-)", "Ending"]
+    keys = ("beginning", "stock_in", "transfer_in", "total_in", "sold", "transfer_out", "total_out",
+            "adjustment", "ending")
+    data = [(r["location_name"], r["sku"] or "", r["product_name"], *(r[k] for k in keys)) for r in rows]
+    data.append(("TOTAL", "", "", *(t[k] for k in keys)))
+    period = date_from if date_from == date_to else f"{date_from} to {date_to}"
+    subtitle = f"{period} — {loc['name'] if loc else 'All locations'}"
+    stamp = f"{date_from}_{date_to}"
+    if request.args.get("format") == "pdf":
+        return pdf_table_response("Inventory Report (Beginning / Ending)", headers, data,
+                                  f"inventory-movement-{stamp}.pdf", subtitle=subtitle, landscape_mode=True,
+                                  col_widths=[80, 50, 110, 50, 48, 50, 46, 44, 52, 48, 62, 50])
+    return xlsx_response(headers, data, f"inventory-movement-{stamp}.xlsx", "Inventory Report")
+
+
 @app.get("/api/reports/receivables/export")
 @roles_or_module_required("ADMIN", "MANAGER", module="reports")
 def export_receivables_report():

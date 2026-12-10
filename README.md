@@ -32,6 +32,11 @@ model maps cleanly onto Postgres+Prisma if/when you want to migrate.
 
 ## What's new in this update
 
+- **Inventory Report with Beginning and Ending inventory.** In **Reports**, pick a date range (and a location, or
+  all) to see, per location and product, the **Beginning** stock, what came in (**Stock In**, **Transfer In**,
+  **Total In**), what went out (**Sold**, **Transfer Out**, **Total Out**), manual **Adjustments** (+/-) and the
+  **Ending** stock. Sold is net of voided / edited sales. Ending up to today matches the Inventory page. Exports to
+  Excel and PDF. The old snapshot is now called **Stock on Hand**.
 - **Accounting / Admin can correct a driver's delivery record (residual).** When the Delivery Driver typed a
   wrong serial number, tare or gross weight, or missed / added a pull-out, **✎ Edit residual** in Generate Billing
   (or **✎ Edit** on the signed record) lets **Accounting** or the **System Administrator / Operation Head** fix it

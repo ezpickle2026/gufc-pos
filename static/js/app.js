@@ -3426,13 +3426,28 @@ async function renderReports(c) {
         <div id="salesRepOut" class="table-wrap"></div>
       </div>
       <div class="card">
-        <h3 style="margin-top:0">Inventory Report</h3>
+        <h3 style="margin-top:0">Stock on Hand</h3>
         <div style="margin-bottom:10px">
           <a class="btn small" href="/api/reports/inventory/export?format=xlsx">Export Excel</a>
           <a class="btn small" href="/api/reports/inventory/export?format=pdf">Export PDF</a>
         </div>
         <div id="invRepOut" class="table-wrap"></div>
       </div>
+    </div>
+    <div class="card" style="margin-bottom:16px">
+      <h3 style="margin-top:0">Inventory Report (Beginning / Ending)</h3>
+      <p style="color:var(--muted);font-size:13px;margin:0 0 10px">Full cylinders per location and product: beginning inventory,
+        what came in (stock in, transfers in), what went out (sold, transfers out), adjustments, and ending inventory.
+        Sold is net of voided / edited sales.</p>
+      <div style="display:flex;gap:8px;margin-bottom:10px;flex-wrap:wrap;align-items:center">
+        <input type="date" id="imFrom"><input type="date" id="imTo">
+        <select id="imLoc"><option value="">All locations</option>
+          ${state.locations.map(l => `<option value="${l.id}">${esc(l.name)}</option>`).join("")}</select>
+        <button class="btn" id="runInvMove">Run</button>
+        <a class="btn small" id="imXlsx" href="#">Export Excel</a>
+        <a class="btn small" id="imPdf" href="#">Export PDF</a>
+      </div>
+      <div id="invMoveOut" class="table-wrap"></div>
     </div>
     <div class="card">
       <h3 style="margin-top:0">Accounts Receivable Report</h3>
@@ -3456,6 +3471,41 @@ async function renderReports(c) {
       </div>
       <div id="swapRepOut"></div>
     </div>`;
+
+  const todayStr = new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+  document.getElementById("imFrom").value = todayStr;
+  document.getElementById("imTo").value = todayStr;
+  const imQs = () => {
+    const qs = new URLSearchParams();
+    const f = document.getElementById("imFrom").value, t = document.getElementById("imTo").value, l = document.getElementById("imLoc").value;
+    if (f) qs.set("from", f); if (t) qs.set("to", t); if (l) qs.set("location_id", l);
+    return qs.toString();
+  };
+  function updateInvMoveLinks() {
+    document.getElementById("imXlsx").href = "/api/reports/inventory-movement/export?format=xlsx&" + imQs();
+    document.getElementById("imPdf").href = "/api/reports/inventory-movement/export?format=pdf&" + imQs();
+  }
+  ["imFrom", "imTo", "imLoc"].forEach(id => document.getElementById(id).addEventListener("change", updateInvMoveLinks));
+  updateInvMoveLinks();
+  async function runInvMove() {
+    let d;
+    try { d = await api("/reports/inventory-movement?" + imQs()); } catch (e) { return; }
+    const t = d.totals;
+    const adj = v => v > 0 ? `+${v}` : `${v}`;
+    const cells = r => `<td style="font-weight:600">${r.beginning}</td><td>${r.stock_in || ""}</td><td>${r.transfer_in || ""}</td>
+      <td style="color:var(--green,#1e9e5a)">${r.total_in || ""}</td><td>${r.sold || ""}</td><td>${r.transfer_out || ""}</td>
+      <td style="color:var(--danger,#c0392b)">${r.total_out || ""}</td><td>${r.adjustment ? adj(r.adjustment) : ""}</td>
+      <td style="font-weight:700">${r.ending}</td>`;
+    document.getElementById("invMoveOut").innerHTML = `<table><thead><tr>
+        <th>Location</th><th>Product</th><th>Beginning</th><th>Stock In</th><th>Transfer In</th><th>Total In</th>
+        <th>Sold</th><th>Transfer Out</th><th>Total Out</th><th>Adjustment</th><th>Ending</th></tr></thead><tbody>
+      ${d.rows.length ? d.rows.map(r => `<tr><td>${esc(r.location_name)}</td><td>${esc(r.product_name)}</td>${cells(r)}</tr>`).join("")
+        : `<tr><td colspan="11" style="color:var(--muted)">No products.</td></tr>`}
+      <tr style="font-weight:700;background:var(--bg)"><td>TOTAL</td><td></td>${cells(t)}</tr>
+    </tbody></table>`;
+  }
+  document.getElementById("runInvMove").addEventListener("click", runInvMove);
+  runInvMove();
 
   const swQs = () => {
     const qs = new URLSearchParams();
