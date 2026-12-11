@@ -864,6 +864,7 @@ def delete_customer(cid):
         )), 400
     try:
         conn.execute("DELETE FROM customer_accounts WHERE customer_id=?", (cid,))
+        conn.execute("DELETE FROM customer_location_pins WHERE customer_id=?", (cid,))
         cur = conn.execute("DELETE FROM customers WHERE id=?", (cid,))
     except sqlite3.IntegrityError:
         conn.close()
@@ -7648,7 +7649,8 @@ def _open_commercial_deliveries(conn, loc):
     each one is assigned to (driver_id / driver_name, None if unassigned)."""
     todo = []
     local_shift = f"{int(round(APP_TZ_OFFSET_HOURS * 60)):+d} minutes"
-    sql = """SELECT ps.*, c.name customer_name, c.account_no, c.address customer_address, c.category
+    sql = """SELECT ps.*, c.name customer_name, c.account_no, c.address customer_address, c.category,
+                    c.latitude, c.longitude
              FROM pending_sales ps JOIN customers c ON c.id=ps.customer_id
              WHERE ps.status='PENDING' AND LOWER(TRIM(COALESCE(c.category,'')))=?
                    AND NOT EXISTS (SELECT 1 FROM delivery_records dr WHERE dr.pending_id=ps.id AND dr.status='SIGNED')
@@ -7661,8 +7663,11 @@ def _open_commercial_deliveries(conn, loc):
         if qty:
             todo.append({"source": "PENDING", "id": r["id"], "ref": r["pending_no"], "ts": _local_ts(r["ts"]),
                          "customer_name": r["customer_name"], "account_no": r["account_no"],
-                         "address": r["delivery_address"] or r["customer_address"], "notes": r["notes"], "qty": qty})
+                         "address": r["delivery_address"] or r["customer_address"], "notes": r["notes"], "qty": qty,
+                         "customer_id": r["customer_id"], "category": r["category"],
+                         "latitude": r["latitude"], "longitude": r["longitude"]})
     sql = """SELECT s.id, s.sale_no, s.dr_no, s.ts, s.notes, c.name customer_name, c.account_no, c.address customer_address,
+                    s.customer_id, c.category, c.latitude, c.longitude,
                     (SELECT COALESCE(SUM(x.qty),0) FROM sale_items x WHERE x.sale_id=s.id AND x.bill_later=1) qty
              FROM sales s JOIN customers c ON c.id=s.customer_id
              WHERE s.status='COMPLETED' AND COALESCE(s.is_billing,0)=0 AND date(s.ts) >= date('now','-30 day')
@@ -7677,7 +7682,9 @@ def _open_commercial_deliveries(conn, loc):
     for r in conn.execute(sql + " ORDER BY s.ts", params).fetchall():
         todo.append({"source": "SALE", "id": r["id"], "ref": r["dr_no"] or r["sale_no"], "ts": _local_ts(r["ts"]),
                      "customer_name": r["customer_name"], "account_no": r["account_no"],
-                     "address": r["customer_address"], "notes": r["notes"], "qty": r["qty"]})
+                     "address": r["customer_address"], "notes": r["notes"], "qty": r["qty"],
+                     "customer_id": r["customer_id"], "category": r["category"],
+                     "latitude": r["latitude"], "longitude": r["longitude"]})
     assigned = {(r["source"], r["source_id"]): r for r in conn.execute(
         "SELECT da.*, u.name driver_name FROM delivery_assignments da JOIN users u ON u.id=da.driver_id").fetchall()}
     for t in todo:
@@ -8012,6 +8019,142 @@ def set_customer_commercial_rate(cid):
     conn.commit()
     conn.close()
     return jsonify(ok=True, commercial_rate=rate)
+
+
+# ------------------------------------------------------------------ client map
+# The delivery team pins a client's location on their phone (GPS) when they
+# deliver; Admin / Operation Head (and roles given "Client Map") see every
+# pinned client on a map, coloured by customer category.
+
+def _client_pin_allowed(conn, role):
+    """Pin Client Location, or a driver's My Deliveries (pin from the delivery card)."""
+    return (has_module_access(conn, role, "client_pin") or has_module_access(conn, role, "driver_deliveries")
+            or has_module_access(conn, role, "client_map"))
+
+
+def _parse_coords(d):
+    try:
+        lat, lng = float(d.get("latitude")), float(d.get("longitude"))
+    except (TypeError, ValueError):
+        return None, None, "Location is missing — turn on the phone's GPS / Location and try again"
+    if not (-90 <= lat <= 90 and -180 <= lng <= 180) or (lat == 0 and lng == 0):
+        return None, None, "That location doesn't look right — try again"
+    return lat, lng, None
+
+
+def _client_pin_out(r):
+    out = {k: r[k] for k in ("id", "account_no", "name", "business_name", "phone", "address", "category",
+                             "status", "latitude", "longitude", "location_accuracy")}
+    out["location_pinned_at"] = _local_ts(r["location_pinned_at"])
+    out["pinned_by_name"] = r["pinned_by_name"]
+    return out
+
+
+CLIENT_PIN_SELECT = """SELECT c.id, c.account_no, c.name, c.business_name, c.phone, c.address, c.category, c.status,
+                              c.latitude, c.longitude, c.location_accuracy, c.location_pinned_at, u.name pinned_by_name
+                       FROM customers c LEFT JOIN users u ON u.id = c.location_pinned_by"""
+
+
+@app.get("/api/client-pins/customers")
+@login_required
+def client_pin_search():
+    """Delivery team: find the customer to pin (active customers only)."""
+    u = session["user"]
+    conn = get_db()
+    if not _client_pin_allowed(conn, u["role"]):
+        conn.close(); return jsonify(error="Forbidden: insufficient permissions"), 403
+    q = request.args.get("q", "").strip()
+    sql, params = CLIENT_PIN_SELECT + " WHERE c.status='ACTIVE'", []
+    if q:
+        like = f"%{q}%"
+        sql += " AND (c.name LIKE ? OR c.business_name LIKE ? OR c.account_no LIKE ? OR c.phone LIKE ? OR c.address LIKE ?)"
+        params += [like] * 5
+    rows = conn.execute(sql + " ORDER BY c.name LIMIT 50", params).fetchall()
+    conn.close()
+    return jsonify([_client_pin_out(r) for r in rows])
+
+
+@app.post("/api/customers/<int:cid>/location")
+@login_required
+def pin_customer_location(cid):
+    """Save the customer's location: the phone's GPS at the customer (source
+    GPS) or a spot picked on the Client Map by Admin (source MAP)."""
+    u = session["user"]
+    d = request.get_json(force=True) or {}
+    conn = get_db()
+    if not _client_pin_allowed(conn, u["role"]):
+        conn.close(); return jsonify(error="Forbidden: insufficient permissions"), 403
+    source = "MAP" if d.get("source") == "MAP" else "GPS"
+    if source == "MAP" and not has_module_access(conn, u["role"], "client_map"):
+        conn.close(); return jsonify(error="Only the Client Map can set a pin by hand"), 403
+    cust = conn.execute("SELECT * FROM customers WHERE id=?", (cid,)).fetchone()
+    if not cust:
+        conn.close(); return jsonify(error="Customer not found"), 404
+    lat, lng, err = _parse_coords(d)
+    if err:
+        conn.close(); return jsonify(error=err), 400
+    acc = d.get("accuracy")
+    try:
+        acc = round(float(acc), 1) if acc not in (None, "") else None
+    except (TypeError, ValueError):
+        acc = None
+    lat, lng = round(lat, 7), round(lng, 7)
+    notes = (d.get("notes") or "").strip()[:300] or None
+    conn.execute("""INSERT INTO customer_location_pins (customer_id, latitude, longitude, accuracy_m, source, pinned_by, notes)
+                    VALUES (?,?,?,?,?,?,?)""", (cid, lat, lng, acc, source, u["id"], notes))
+    conn.execute("""UPDATE customers SET latitude=?, longitude=?, location_accuracy=?, location_pinned_at=datetime('now'),
+                    location_pinned_by=? WHERE id=?""", (lat, lng, acc, u["id"], cid))
+    before = (f"{cust['latitude']},{cust['longitude']}" if cust["latitude"] is not None else "none")
+    audit(conn, "PIN_LOCATION", "CUSTOMERS", cid,
+          f"{cust['name']}: {before} -> {lat},{lng} ({source}{f', ±{acc:g} m' if acc is not None else ''})")
+    conn.commit()
+    row = conn.execute(CLIENT_PIN_SELECT + " WHERE c.id=?", (cid,)).fetchone()
+    conn.close()
+    return jsonify(_client_pin_out(row))
+
+
+@app.delete("/api/customers/<int:cid>/location")
+@roles_or_module_required("ADMIN", module="client_map")
+def clear_customer_location(cid):
+    """Remove a wrong pin (the pin history is kept)."""
+    conn = get_db()
+    cust = conn.execute("SELECT * FROM customers WHERE id=?", (cid,)).fetchone()
+    if not cust:
+        conn.close(); return jsonify(error="Customer not found"), 404
+    conn.execute("""UPDATE customers SET latitude=NULL, longitude=NULL, location_accuracy=NULL,
+                    location_pinned_at=NULL, location_pinned_by=NULL WHERE id=?""", (cid,))
+    audit(conn, "CLEAR_LOCATION", "CUSTOMERS", cid,
+          f"{cust['name']}: removed pin {cust['latitude']},{cust['longitude']}")
+    conn.commit()
+    conn.close()
+    return jsonify(ok=True)
+
+
+@app.get("/api/client-map")
+@roles_or_module_required("ADMIN", module="client_map")
+def client_map():
+    """Every customer with its pin (or none), for the Client Map."""
+    conn = get_db()
+    rows = conn.execute(CLIENT_PIN_SELECT + " ORDER BY c.name").fetchall()
+    cats = [r["name"] for r in conn.execute("SELECT name FROM customer_categories ORDER BY name").fetchall()]
+    conn.close()
+    return jsonify(customers=[_client_pin_out(r) for r in rows], categories=cats)
+
+
+@app.get("/api/customers/<int:cid>/location-history")
+@roles_or_module_required("ADMIN", module="client_map")
+def customer_location_history(cid):
+    conn = get_db()
+    rows = conn.execute("""SELECT p.*, u.name pinned_by_name FROM customer_location_pins p
+                           LEFT JOIN users u ON u.id = p.pinned_by WHERE p.customer_id=? ORDER BY p.id DESC LIMIT 50""",
+                        (cid,)).fetchall()
+    conn.close()
+    out = []
+    for r in rows:
+        x = dict(r)
+        x["pinned_at"] = _local_ts(r["pinned_at"])
+        out.append(x)
+    return jsonify(out)
 
 
 def money_fmt(n):
