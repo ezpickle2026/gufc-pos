@@ -1026,7 +1026,12 @@ def build_customer_ledger(conn, cid, date_from=None, date_to=None, breakdown=Fal
 
     events = []
     for s in sales:
-        if s["is_opening_balance"]:
+        if s["is_opening_balance"] and (s["sale_no"] or "").startswith("BC-"):
+            # A bounced cheque re-charged to the account (Remittance & Deposits):
+            # a charge on the day it bounced, not part of the beginning balance.
+            events.append({"date": s["ts"], "type": "BOUNCED CHEQUE", "ref": s["invoice_no"] or s["sale_no"],
+                           "debit": s["total"], "credit": 0})
+        elif s["is_opening_balance"]:
             # Arrears are stored on their as-of date (already local time).
             events.append({"date": s["ts"], "type": "PREVIOUS ARREARS", "ref": s["invoice_no"] or s["sale_no"],
                            "debit": s["total"], "credit": 0, "opening": True})
@@ -2969,6 +2974,7 @@ def _expand_package(conn, it, lock):
 
 # Child tables first so foreign keys never block a delete.
 RESET_TRANSACTION_TABLES = [
+    "remittance_lines", "remittances", "cheques", "bank_deposits", "cash_transactions",
     "pending_sales", "payments", "receivables", "sale_items",
     "commercial_delivery_cylinders", "commercial_pullouts", "commercial_deliveries",
     "sales",
@@ -4163,10 +4169,23 @@ def pay_receivable(rid):
     if wht:
         conn.execute("UPDATE sales SET withholding_tax=?, withholding_tax_ts=datetime('now'), balance = balance - ? WHERE id=?",
                      (wht, wht, r["sale_id"]))
-    conn.execute(
+    cur = conn.execute(
         "INSERT INTO payments (sale_id, method, amount, reference, user_id, payment_source) VALUES (?,?,?,?,?,'AR_COLLECTION')",
         (r["sale_id"], method, amount, d.get("reference") or f"AR-{r['invoice_no']}", session["user"]["id"]),
     )
+    if method.strip().lower() in CHEQUE_METHODS:
+        # Into the cheque register right away, with its bank and date.
+        try:
+            cheque_date = str(_parse_date(d["cheque_date"], "cheque_date")) if d.get("cheque_date") else None
+        except ValueError:
+            cheque_date = None
+        conn.execute(
+            """INSERT INTO cheques (payment_id, sale_id, customer_id, location_id, received_date, cheque_no, bank,
+                                    cheque_date, amount, status, updated_at)
+               VALUES (?,?,?,?,date('now'),?,?,?,?,'ON_HAND',datetime('now'))""",
+            (cur.lastrowid, r["sale_id"], r["customer_id"], r["sale_location_id"],
+             (d.get("reference") or "").strip()[:60] or None, (d.get("cheque_bank") or "").strip()[:80] or None,
+             cheque_date, amount))
     conn.execute("UPDATE sales SET paid = paid + ?, balance = balance - ? WHERE id=?",
                  (amount, amount, r["sale_id"]))
     recompute_receivable_status(conn, rid)
@@ -4425,6 +4444,9 @@ def delete_opening_balance(rid):
         conn.close(); return jsonify(error="Not found"), 404
     if not r["is_opening_balance"]:
         conn.close(); return jsonify(error="Only previous-arrears entries can be removed here"), 400
+    if conn.execute("SELECT 1 FROM cheques WHERE bounce_receivable_id=?", (rid,)).fetchone():
+        conn.close()
+        return jsonify(error="This is a bounced cheque — undo it from Remittance & Deposits > Cheques instead"), 400
     if r["paid"] > 0 or conn.execute("SELECT 1 FROM payments WHERE sale_id=?", (r["sale_id"],)).fetchone():
         conn.close(); return jsonify(error="Payments have already been recorded against this — it can't be removed"), 400
     conn.execute("DELETE FROM receivables WHERE id=?", (rid,))
@@ -6327,6 +6349,991 @@ def export_end_of_day_report():
     if request.args.get("format") == "xlsx":
         return eod_xlsx_response(data, fname + ".xlsx")
     return eod_pdf_response(data, fname + ".pdf")
+
+
+# ---------------------------------------------------------------- remittance & deposits
+# Check and balance of the money side of sales and receivables:
+#   * Remittance: a staff member turns over what they collected on a day
+#     (per payment method). The expected amount comes from the payments
+#     recorded in the system, so any short / over shows right away.
+#   * Cheque register: every cheque payment (POS or receivable collection)
+#     is tracked On Hand -> Deposited -> Cleared or Bounced. A bounced cheque
+#     puts the amount back on the customer's account as a new receivable.
+#   * Bank deposits: cash and cheques taken to the bank (deposit slip).
+#   * Other cash transactions: expenses paid from collections, cash
+#     advances, change fund, other income, ...
+#   * Reconciliation report: collections vs remittances, cash on hand,
+#     cheques, and the sales / receivables roll-forward for a period.
+# Collections are dated like the End of Day report (date(p.ts)) so a staff
+# member's remittance matches their End of Day report for the same day.
+
+REMIT_ROLES = ("ADMIN", "MANAGER", "ACCOUNTING")
+REMIT_METHODS = ["Cash", "GCash", "Bank Transfer", "Maya", "Cheque", "Other"]
+CHEQUE_METHODS = ("cheque", "check")
+CASH_TXN_TYPES = {
+    "EXPENSE": ("OUT", "Expense paid from collections"),
+    "CASH_ADVANCE": ("OUT", "Cash advance / vale"),
+    "REFUND": ("OUT", "Refund to customer"),
+    "TURNOVER": ("OUT", "Turned over to owner / head office"),
+    "OTHER_OUT": ("OUT", "Other cash out"),
+    "CHANGE_FUND": ("IN", "Change fund / cash float"),
+    "OTHER_INCOME": ("IN", "Other income"),
+    "SHORTAGE_PAID": ("IN", "Shortage paid back by staff"),
+    "OTHER_IN": ("IN", "Other cash in"),
+}
+CHEQUE_STATUSES = ("ON_HAND", "DEPOSITED", "CLEARED", "BOUNCED", "CANCELLED")
+
+
+def _remit_location(u, location_id):
+    """Finance roles see every location; anyone else (a custom role given
+    the module) only their own."""
+    if u["role"] in ALL_LOCATION_FINANCE_ROLES:
+        return location_id or None
+    return u["location_id"]
+
+
+def _money(v, field="amount", allow_zero=True):
+    try:
+        v = round(float(str(v if v not in (None, "") else 0).replace(",", "")), 2)
+    except (TypeError, ValueError):
+        raise ValueError(f"{field} must be a number")
+    if v < 0 or (not allow_zero and v <= 0):
+        raise ValueError(f"{field} must be greater than zero" if not allow_zero else f"{field} can't be negative")
+    return v
+
+
+def _date_range_args():
+    today = datetime.now().strftime("%Y-%m-%d")
+    date_from = request.args.get("from") or today
+    date_to = request.args.get("to") or date_from
+    f, t = _parse_date(date_from, "from"), _parse_date(date_to, "to")
+    if t < f:
+        raise ValueError("The To date can't be before the From date")
+    return str(f), str(t)
+
+
+def sync_cheques(conn):
+    """Keep the cheque register in step with the payments table: a new
+    cheque payment gets a row; a cheque still On Hand follows its payment
+    (amount, customer) and is cancelled if the payment was removed, changed
+    to another method or its sale voided."""
+    meth = "lower(trim(p.method)) IN ('cheque','check')"
+    for p in conn.execute(
+            f"""SELECT p.id, p.sale_id, p.amount, p.reference, date(p.ts) d, s.customer_id, s.location_id
+                FROM payments p JOIN sales s ON s.id=p.sale_id
+                LEFT JOIN cheques c ON c.payment_id=p.id
+                WHERE c.id IS NULL AND {meth} AND s.status='COMPLETED'""").fetchall():
+        ref = (p["reference"] or "").strip()
+        if ref.upper().startswith("AR-"):  # the automatic reference of a receivable payment
+            ref = ""
+        conn.execute(
+            """INSERT INTO cheques (payment_id, sale_id, customer_id, location_id, received_date, cheque_no,
+                                    amount, status, updated_at) VALUES (?,?,?,?,?,?,?,'ON_HAND',datetime('now'))""",
+            (p["id"], p["sale_id"], p["customer_id"], p["location_id"], p["d"], ref[:60] or None, p["amount"]))
+    rows = conn.execute(
+        f"""SELECT c.id, c.status, c.amount, c.customer_id, p.id pid, p.amount pamount,
+                   ({meth}) is_cheque, s.status sstatus, s.customer_id scust
+            FROM cheques c LEFT JOIN payments p ON p.id=c.payment_id LEFT JOIN sales s ON s.id=p.sale_id
+            WHERE c.payment_id IS NOT NULL AND c.status IN ('ON_HAND','CANCELLED')""").fetchall()
+    for c in rows:
+        valid = c["pid"] is not None and c["is_cheque"] and c["sstatus"] == "COMPLETED"
+        if c["status"] == "ON_HAND":
+            if not valid:
+                conn.execute("UPDATE cheques SET status='CANCELLED', notes=TRIM(COALESCE(notes,'') || ' [payment removed / voided]'), "
+                             "updated_at=datetime('now') WHERE id=?", (c["id"],))
+            elif abs((c["amount"] or 0) - c["pamount"]) > 0.004 or c["customer_id"] != c["scust"]:
+                conn.execute("UPDATE cheques SET amount=?, customer_id=?, updated_at=datetime('now') WHERE id=?",
+                             (c["pamount"], c["scust"], c["id"]))
+        elif valid:  # cancelled earlier, but the payment is a valid cheque again
+            conn.execute("UPDATE cheques SET status='ON_HAND', amount=?, customer_id=?, updated_at=datetime('now') WHERE id=?",
+                         (c["pamount"], c["scust"], c["id"]))
+
+
+def _collected(conn, date_from, date_to, user_id=None, location_id=None):
+    """Payments recorded in the system, per day / collector / method."""
+    where = ["s.status='COMPLETED'", "date(p.ts) BETWEEN date(?) AND date(?)"]
+    prm = [date_from, date_to]
+    if user_id:
+        where.append("p.user_id=?"); prm.append(user_id)
+    if location_id:
+        where.append("s.location_id=?"); prm.append(location_id)
+    return conn.execute(
+        f"""SELECT date(p.ts) d, p.user_id, p.method, ROUND(SUM(p.amount),2) amount, COUNT(*) n
+            FROM payments p JOIN sales s ON s.id=p.sale_id
+            WHERE {' AND '.join(where)} GROUP BY date(p.ts), p.user_id, p.method""", prm).fetchall()
+
+
+def _remitted(conn, date_from, date_to, user_id=None, location_id=None):
+    where = ["r.status='RECEIVED'", "r.collection_date BETWEEN ? AND ?"]
+    prm = [date_from, date_to]
+    if user_id:
+        where.append("r.remitted_by=?"); prm.append(user_id)
+    if location_id:
+        where.append("r.location_id=?"); prm.append(location_id)
+    return conn.execute(
+        f"""SELECT r.collection_date d, r.remitted_by user_id, l.method,
+                   ROUND(SUM(l.expected),2) expected, ROUND(SUM(l.amount),2) amount, COUNT(DISTINCT r.id) n
+            FROM remittances r JOIN remittance_lines l ON l.remittance_id=r.id
+            WHERE {' AND '.join(where)} GROUP BY r.collection_date, r.remitted_by, l.method""", prm).fetchall()
+
+
+def _expected_for(conn, collection_date, user_id):
+    """Per method: collected that day by the staff member, already covered
+    by earlier remittances, and what this remittance is expected to cover."""
+    collected = {r["method"]: r for r in _collected(conn, collection_date, collection_date, user_id)}
+    remitted = {r["method"]: r for r in _remitted(conn, collection_date, collection_date, user_id)}
+    out = []
+    for m in list(dict.fromkeys(REMIT_METHODS + list(collected) + list(remitted))):
+        c = collected.get(m)
+        r = remitted.get(m)
+        col = c["amount"] if c else 0.0
+        prev = r["expected"] if r else 0.0
+        prev_amt = r["amount"] if r else 0.0
+        out.append({"method": m, "collected": round(col, 2), "count": c["n"] if c else 0,
+                    "already_remitted": round(prev_amt, 2), "already_expected": round(prev, 2),
+                    "expected": round(col - prev, 2)})
+    return out
+
+
+@app.get("/api/remittances/staff")
+@roles_or_module_required(*REMIT_ROLES, module="remittances")
+def remittance_staff():
+    conn = get_db()
+    rows = conn.execute("SELECT id, name, role, location_id FROM users WHERE active=1 ORDER BY name").fetchall()
+    conn.close()
+    return jsonify([dict(r) for r in rows])
+
+
+@app.get("/api/remittances/expected")
+@roles_or_module_required(*REMIT_ROLES, module="remittances")
+def remittance_expected():
+    try:
+        d = str(_parse_date(request.args.get("date") or datetime.now().strftime("%Y-%m-%d"), "date"))
+    except ValueError as e:
+        return jsonify(error=str(e)), 400
+    user_id = request.args.get("user_id", type=int)
+    if not user_id:
+        return jsonify(error="Choose the staff member who is remitting"), 400
+    conn = get_db()
+    lines = _expected_for(conn, d, user_id)
+    payments = conn.execute(
+        """SELECT p.id, p.ts, p.method, p.amount, p.reference, p.payment_source, s.sale_no,
+                  COALESCE(c.name, s.walkin_name, 'Walk-in') customer_name, l.name location_name,
+                  (SELECT r.invoice_no FROM receivables r WHERE r.sale_id=s.id) invoice_no
+           FROM payments p JOIN sales s ON s.id=p.sale_id LEFT JOIN customers c ON c.id=s.customer_id
+           JOIN locations l ON l.id=s.location_id
+           WHERE s.status='COMPLETED' AND date(p.ts)=date(?) AND p.user_id=? ORDER BY p.ts""", (d, user_id)).fetchall()
+    staff = conn.execute("SELECT id, name, location_id FROM users WHERE id=?", (user_id,)).fetchone()
+    conn.close()
+    return jsonify(date=d, user_id=user_id, staff=dict(staff) if staff else None, lines=lines,
+                   payments=[{**dict(p), "ts": _local_ts(p["ts"])} for p in payments])
+
+
+def _remittance_row(conn, rid):
+    r = conn.execute(
+        """SELECT r.*, l.name location_name, ub.name remitted_by_name, ur.name received_by_name, uc.name cancelled_by_name
+           FROM remittances r LEFT JOIN locations l ON l.id=r.location_id
+           LEFT JOIN users ub ON ub.id=r.remitted_by LEFT JOIN users ur ON ur.id=r.received_by
+           LEFT JOIN users uc ON uc.id=r.cancelled_by WHERE r.id=?""", (rid,)).fetchone()
+    if not r:
+        return None
+    out = dict(r)
+    out["ts"] = _local_ts(r["ts"])
+    out["variance"] = round(r["amount_total"] - r["expected_total"], 2)
+    out["lines"] = [dict(x) | {"variance": round(x["amount"] - x["expected"], 2)} for x in conn.execute(
+        "SELECT method, expected, amount FROM remittance_lines WHERE remittance_id=? ORDER BY id", (rid,)).fetchall()]
+    try:
+        out["cash_count"] = json.loads(r["cash_count"]) if r["cash_count"] else None
+    except ValueError:
+        out["cash_count"] = None
+    return out
+
+
+@app.get("/api/remittances")
+@roles_or_module_required(*REMIT_ROLES, module="remittances")
+def list_remittances():
+    u = session["user"]
+    try:
+        date_from, date_to = _date_range_args()
+    except ValueError as e:
+        return jsonify(error=str(e)), 400
+    loc = _remit_location(u, request.args.get("location_id", type=int))
+    where, prm = ["r.collection_date BETWEEN ? AND ?"], [date_from, date_to]
+    if loc:
+        where.append("r.location_id=?"); prm.append(loc)
+    if request.args.get("user_id", type=int):
+        where.append("r.remitted_by=?"); prm.append(request.args.get("user_id", type=int))
+    conn = get_db()
+    ids = [r["id"] for r in conn.execute(
+        f"SELECT r.id FROM remittances r WHERE {' AND '.join(where)} ORDER BY r.collection_date DESC, r.id DESC", prm)]
+    rows = [_remittance_row(conn, i) for i in ids]
+    conn.close()
+    return jsonify(rows)
+
+
+@app.get("/api/remittances/<int:rid>")
+@roles_or_module_required(*REMIT_ROLES, module="remittances")
+def get_remittance(rid):
+    conn = get_db()
+    r = _remittance_row(conn, rid)
+    conn.close()
+    if not r:
+        return jsonify(error="Not found"), 404
+    return jsonify(r)
+
+
+@app.post("/api/remittances")
+@roles_or_module_required(*REMIT_ROLES, module="remittances")
+def create_remittance():
+    u = session["user"]
+    d = request.get_json(force=True) or {}
+    conn = get_db()
+    try:
+        collection_date = str(_parse_date(d.get("collection_date"), "Collection date"))
+        remit_date = str(_parse_date(d.get("remit_date") or datetime.now().strftime("%Y-%m-%d"), "Date received"))
+        if remit_date < collection_date:
+            raise ValueError("The date received can't be before the collection date")
+        if remit_date > datetime.now().strftime("%Y-%m-%d"):
+            raise ValueError("The date received can't be in the future")
+        staff = conn.execute("SELECT id, name, location_id FROM users WHERE id=?", (d.get("remitted_by"),)).fetchone()
+        if not staff:
+            raise ValueError("Choose the staff member who is remitting")
+        location_id = d.get("location_id") or staff["location_id"]
+        if u["role"] not in ALL_LOCATION_FINANCE_ROLES:
+            location_id = u["location_id"]
+        if location_id and not conn.execute("SELECT 1 FROM locations WHERE id=?", (location_id,)).fetchone():
+            raise ValueError("Unknown location")
+        amounts = {}
+        for ln in d.get("lines") or []:
+            m = (ln.get("method") or "").strip()[:40]
+            if m:
+                amounts[m] = round(amounts.get(m, 0) + _money(ln.get("amount"), f"{m} amount"), 2)
+        expected = {e["method"]: e["expected"] for e in _expected_for(conn, collection_date, staff["id"])}
+        lines = [(m, expected.get(m, 0.0), amounts.get(m, 0.0))
+                 for m in dict.fromkeys(list(expected) + list(amounts))
+                 if abs(expected.get(m, 0.0)) > 0.004 or amounts.get(m, 0.0) > 0.004]
+        if not lines:
+            raise ValueError("Nothing to remit: no collections on that day and no amounts entered")
+        cash_count = d.get("cash_count")
+        if cash_count is not None and not isinstance(cash_count, (dict, list)):
+            cash_count = None
+        exp_total = round(sum(x[1] for x in lines), 2)
+        amt_total = round(sum(x[2] for x in lines), 2)
+        notes = (d.get("notes") or "").strip()[:500] or None
+        if abs(amt_total - exp_total) > 0.009 and not notes:
+            raise ValueError(f"The remittance is {'short' if amt_total < exp_total else 'over'} by "
+                             f"{abs(amt_total - exp_total):,.2f} — add a note explaining it")
+        no = next_number(conn, "RM", "remittances", "remittance_no")
+        cur = conn.execute(
+            """INSERT INTO remittances (remittance_no, collection_date, remit_date, location_id, remitted_by, received_by,
+                                        expected_total, amount_total, cash_count, notes)
+               VALUES (?,?,?,?,?,?,?,?,?,?)""",
+            (no, collection_date, remit_date, location_id, staff["id"], u["id"], exp_total, amt_total,
+             json.dumps(cash_count) if cash_count else None, notes))
+        rid = cur.lastrowid
+        for m, e, a in lines:
+            conn.execute("INSERT INTO remittance_lines (remittance_id, method, expected, amount) VALUES (?,?,?,?)",
+                         (rid, m, e, a))
+        audit(conn, "CREATE", "REMITTANCES", rid,
+              f"{no}: {staff['name']} collections of {collection_date} — expected {exp_total:.2f}, "
+              f"remitted {amt_total:.2f}, variance {amt_total - exp_total:+.2f}")
+        conn.commit()
+    except ValueError as e:
+        conn.rollback(); conn.close()
+        return jsonify(error=str(e)), 400
+    out = _remittance_row(conn, rid)
+    conn.close()
+    return jsonify(out), 201
+
+
+@app.post("/api/remittances/<int:rid>/cancel")
+@roles_or_module_required(*REMIT_ROLES, module="remittances")
+def cancel_remittance(rid):
+    reason = ((request.get_json(force=True) or {}).get("reason") or "").strip()
+    if not reason:
+        return jsonify(error="Give the reason for cancelling"), 400
+    conn = get_db()
+    r = conn.execute("SELECT * FROM remittances WHERE id=?", (rid,)).fetchone()
+    if not r:
+        conn.close(); return jsonify(error="Not found"), 404
+    if r["status"] == "CANCELLED":
+        conn.close(); return jsonify(error="Already cancelled"), 400
+    conn.execute("UPDATE remittances SET status='CANCELLED', cancelled_at=datetime('now'), cancelled_by=?, cancel_reason=? "
+                 "WHERE id=?", (session["user"]["id"], reason[:300], rid))
+    audit(conn, "CANCEL", "REMITTANCES", rid, f"{r['remittance_no']} cancelled: {reason}")
+    conn.commit()
+    conn.close()
+    return jsonify(ok=True)
+
+
+# ----- cheque register
+
+def _cheque_rows(conn, where="1=1", prm=()):
+    rows = conn.execute(
+        f"""SELECT ch.*, COALESCE(c.name, s.walkin_name, 'Walk-in') customer_name, c.account_no, s.sale_no,
+                   (SELECT r.invoice_no FROM receivables r WHERE r.sale_id=ch.sale_id) invoice_no,
+                   p.payment_source, uu.name collected_by, l.name location_name,
+                   bd.deposit_no, bd.deposit_date, bd.bank_account deposit_account,
+                   br.invoice_no bounce_invoice_no, br.balance bounce_balance
+            FROM cheques ch LEFT JOIN sales s ON s.id=ch.sale_id LEFT JOIN customers c ON c.id=ch.customer_id
+            LEFT JOIN payments p ON p.id=ch.payment_id LEFT JOIN users uu ON uu.id=p.user_id
+            LEFT JOIN locations l ON l.id=ch.location_id
+            LEFT JOIN bank_deposits bd ON bd.id=ch.deposit_id
+            LEFT JOIN receivables br ON br.id=ch.bounce_receivable_id
+            WHERE {where} ORDER BY COALESCE(ch.cheque_date, ch.received_date), ch.id""", prm).fetchall()
+    today = datetime.now().strftime("%Y-%m-%d")
+    out = []
+    for r in rows:
+        x = dict(r)
+        x["post_dated"] = bool(r["cheque_date"] and r["cheque_date"] > today)
+        out.append(x)
+    return out
+
+
+@app.get("/api/cheques")
+@roles_or_module_required(*REMIT_ROLES, module="remittances")
+def list_cheques():
+    u = session["user"]
+    conn = get_db()
+    sync_cheques(conn)
+    conn.commit()
+    where, prm = [], []
+    status = (request.args.get("status") or "").upper()
+    if status == "OPEN":
+        where.append("ch.status IN ('ON_HAND','DEPOSITED')")
+    elif status in CHEQUE_STATUSES:
+        where.append("ch.status=?"); prm.append(status)
+    loc = _remit_location(u, request.args.get("location_id", type=int))
+    if loc:
+        where.append("ch.location_id=?"); prm.append(loc)
+    q = (request.args.get("q") or "").strip()
+    if q:
+        where.append("(ch.cheque_no LIKE ? OR ch.bank LIKE ? OR c.name LIKE ? OR s.sale_no LIKE ? OR s.walkin_name LIKE ?)")
+        prm += [f"%{q}%"] * 5
+    if request.args.get("from") and request.args.get("to"):
+        where.append("ch.received_date BETWEEN ? AND ?"); prm += [request.args["from"], request.args["to"]]
+    rows = _cheque_rows(conn, " AND ".join(where) or "1=1", prm)
+    summary = {s: {"count": 0, "amount": 0.0} for s in CHEQUE_STATUSES}
+    for r in _cheque_rows(conn, "ch.location_id=?" if loc else "1=1", (loc,) if loc else ()):
+        summary[r["status"]]["count"] += 1
+        summary[r["status"]]["amount"] = round(summary[r["status"]]["amount"] + r["amount"], 2)
+    conn.close()
+    return jsonify(cheques=rows, summary=summary)
+
+
+@app.put("/api/cheques/<int:cid>")
+@roles_or_module_required(*REMIT_ROLES, module="remittances")
+def update_cheque(cid):
+    d = request.get_json(force=True) or {}
+    conn = get_db()
+    ch = conn.execute("SELECT * FROM cheques WHERE id=?", (cid,)).fetchone()
+    if not ch:
+        conn.close(); return jsonify(error="Not found"), 404
+    try:
+        cheque_date = str(_parse_date(d["cheque_date"], "Cheque date")) if d.get("cheque_date") else None
+    except ValueError as e:
+        conn.close(); return jsonify(error=str(e)), 400
+    vals = ((d.get("cheque_no") or "").strip()[:60] or None, (d.get("bank") or "").strip()[:80] or None,
+            cheque_date, (d.get("notes") or "").strip()[:300] or None)
+    conn.execute("UPDATE cheques SET cheque_no=?, bank=?, cheque_date=?, notes=?, updated_at=datetime('now') WHERE id=?",
+                 vals + (cid,))
+    # Keep the payment's reference showing the cheque number.
+    if ch["payment_id"] and vals[0]:
+        conn.execute("UPDATE payments SET reference=? WHERE id=?", (vals[0], ch["payment_id"]))
+    audit(conn, "UPDATE", "CHEQUES", cid,
+          f"Cheque {ch['cheque_no'] or '-'} -> no={vals[0] or '-'} bank={vals[1] or '-'} date={vals[2] or '-'}")
+    conn.commit()
+    conn.close()
+    return jsonify(ok=True)
+
+
+def _create_bounced_receivable(conn, ch, customer, location_id, bounce_date):
+    """A bounced cheque puts the amount back on the customer's account as a
+    new receivable (BC-...). Like previous arrears it isn't a sale, so sales
+    reports don't count it twice; on the SOA it shows as BOUNCED CHEQUE."""
+    sale_no = next_number(conn, "BC", "sales", "sale_no")
+    invoice_no = next_number(conn, "BC", "receivables", "invoice_no")
+    note = f"Bounced cheque {ch['cheque_no'] or ''} {('(' + ch['bank'] + ')') if ch['bank'] else ''}".strip()
+    if ch["sale_id"]:
+        src = conn.execute("SELECT sale_no FROM sales WHERE id=?", (ch["sale_id"],)).fetchone()
+        if src:
+            note += f" — paid on {src['sale_no']}"
+    cur = conn.execute(
+        """INSERT INTO sales (sale_no, ts, location_id, user_id, customer_id, sale_type, subtotal, discount, total,
+                              paid, balance, notes, is_opening_balance)
+           VALUES (?,?,?,?,?,'CREDIT',?,0,?,0,?,?,1)""",
+        (sale_no, f"{bounce_date} 00:00:00", location_id, session["user"]["id"], customer["id"],
+         ch["amount"], ch["amount"], ch["amount"], note))
+    cur = conn.execute(
+        """INSERT INTO receivables (sale_id, customer_id, invoice_no, invoice_date, due_date, amount, paid, balance, status)
+           VALUES (?,?,?,?,?,?,0,?,'CURRENT')""",
+        (cur.lastrowid, customer["id"], invoice_no, bounce_date, bounce_date, ch["amount"], ch["amount"]))
+    rid = cur.lastrowid
+    recompute_receivable_status(conn, rid)
+    return rid, invoice_no
+
+
+@app.post("/api/cheques/<int:cid>/status")
+@roles_or_module_required(*REMIT_ROLES, module="remittances")
+def set_cheque_status(cid):
+    """action: clear | bounce | undo (Cleared / Bounced back to Deposited)."""
+    d = request.get_json(force=True) or {}
+    action = (d.get("action") or "").lower()
+    conn = get_db()
+    ch = conn.execute("SELECT * FROM cheques WHERE id=?", (cid,)).fetchone()
+    if not ch:
+        conn.close(); return jsonify(error="Not found"), 404
+    label = f"cheque {ch['cheque_no'] or '#' + str(cid)} ({ch['amount']:,.2f})"
+    try:
+        when = str(_parse_date(d.get("date") or datetime.now().strftime("%Y-%m-%d"), "date"))
+        if action == "clear":
+            if ch["status"] != "DEPOSITED":
+                raise ValueError("Only a deposited cheque can be marked cleared")
+            conn.execute("UPDATE cheques SET status='CLEARED', cleared_date=?, updated_at=datetime('now') WHERE id=?",
+                         (when, cid))
+            audit(conn, "CLEAR", "CHEQUES", cid, f"{label} cleared on {when}")
+            result = {}
+        elif action == "bounce":
+            if ch["status"] not in ("DEPOSITED", "ON_HAND"):
+                raise ValueError("Only an on-hand or deposited cheque can be marked bounced")
+            reason = (d.get("reason") or "").strip()[:200]
+            if not reason:
+                raise ValueError("Give the reason (e.g. DAIF, Account Closed, Stop Payment)")
+            customer_id = d.get("customer_id") or ch["customer_id"]
+            customer = conn.execute("SELECT * FROM customers WHERE id=?", (customer_id,)).fetchone() if customer_id else None
+            rid, inv = (None, None)
+            if customer:
+                rid, inv = _create_bounced_receivable(conn, ch, customer, ch["location_id"] or session["user"]["location_id"]
+                                                      or conn.execute("SELECT id FROM locations ORDER BY id").fetchone()["id"],
+                                                      when)
+            conn.execute("""UPDATE cheques SET status='BOUNCED', bounced_date=?, bounce_reason=?, bounce_receivable_id=?,
+                            customer_id=COALESCE(?, customer_id), updated_at=datetime('now') WHERE id=?""",
+                         (when, reason, rid, customer["id"] if customer else None, cid))
+            audit(conn, "BOUNCE", "CHEQUES", cid, f"{label} bounced on {when}: {reason}"
+                  + (f" — re-charged to {customer['name']} as {inv}" if customer else " — no customer, not re-charged"))
+            result = {"invoice_no": inv}
+        elif action == "undo":
+            if ch["status"] == "CLEARED":
+                conn.execute("UPDATE cheques SET status='DEPOSITED', cleared_date=NULL, updated_at=datetime('now') WHERE id=?", (cid,))
+            elif ch["status"] == "BOUNCED":
+                if ch["bounce_receivable_id"]:
+                    r = conn.execute("SELECT * FROM receivables WHERE id=?", (ch["bounce_receivable_id"],)).fetchone()
+                    if r:
+                        if r["paid"] > 0.004 or conn.execute("SELECT 1 FROM payments WHERE sale_id=?", (r["sale_id"],)).fetchone():
+                            raise ValueError(f"The customer already paid on {r['invoice_no']} — it can't be undone")
+                        conn.execute("DELETE FROM receivables WHERE id=?", (r["id"],))
+                        conn.execute("DELETE FROM sales WHERE id=?", (r["sale_id"],))
+                conn.execute("""UPDATE cheques SET status=?, bounced_date=NULL, bounce_reason=NULL,
+                                bounce_receivable_id=NULL, updated_at=datetime('now') WHERE id=?""",
+                             ("DEPOSITED" if ch["deposit_id"] else "ON_HAND", cid))
+            else:
+                raise ValueError("Only a cleared or bounced cheque can be undone")
+            audit(conn, "UNDO", "CHEQUES", cid, f"{label}: {ch['status']} undone")
+            result = {}
+        else:
+            raise ValueError("Unknown action")
+        conn.commit()
+    except ValueError as e:
+        conn.rollback(); conn.close()
+        return jsonify(error=str(e)), 400
+    conn.close()
+    return jsonify(ok=True, **result)
+
+
+# ----- bank deposits
+
+def _deposit_rows(conn, where="1=1", prm=()):
+    rows = conn.execute(
+        f"""SELECT bd.*, l.name location_name, uu.name deposited_by_name, uc.name cancelled_by_name
+            FROM bank_deposits bd LEFT JOIN locations l ON l.id=bd.location_id
+            LEFT JOIN users uu ON uu.id=bd.user_id LEFT JOIN users uc ON uc.id=bd.cancelled_by
+            WHERE {where} ORDER BY bd.deposit_date DESC, bd.id DESC""", prm).fetchall()
+    out = []
+    for r in rows:
+        x = dict(r)
+        x["ts"] = _local_ts(r["ts"])
+        x["cheques"] = _cheque_rows(conn, "ch.deposit_id=?", (r["id"],))
+        out.append(x)
+    return out
+
+
+@app.get("/api/bank-deposits")
+@roles_or_module_required(*REMIT_ROLES, module="remittances")
+def list_bank_deposits():
+    u = session["user"]
+    try:
+        date_from, date_to = _date_range_args()
+    except ValueError as e:
+        return jsonify(error=str(e)), 400
+    where, prm = ["bd.deposit_date BETWEEN ? AND ?"], [date_from, date_to]
+    loc = _remit_location(u, request.args.get("location_id", type=int))
+    if loc:
+        where.append("bd.location_id=?"); prm.append(loc)
+    conn = get_db()
+    rows = _deposit_rows(conn, " AND ".join(where), prm)
+    accounts = [r["bank_account"] for r in conn.execute(
+        "SELECT bank_account, MAX(id) m FROM bank_deposits GROUP BY bank_account ORDER BY m DESC LIMIT 20")]
+    today = datetime.now().strftime("%Y-%m-%d")
+    on_hand = {l["id"]: _cash_on_hand(conn, today, l["id"]) for l in conn.execute("SELECT id FROM locations")}
+    conn.close()
+    return jsonify(deposits=rows, bank_accounts=accounts, cash_on_hand=on_hand)
+
+
+@app.post("/api/bank-deposits")
+@roles_or_module_required(*REMIT_ROLES, module="remittances")
+def create_bank_deposit():
+    u = session["user"]
+    d = request.get_json(force=True) or {}
+    conn = get_db()
+    try:
+        sync_cheques(conn)
+        deposit_date = str(_parse_date(d.get("deposit_date"), "Deposit date"))
+        if deposit_date > datetime.now().strftime("%Y-%m-%d"):
+            raise ValueError("The deposit date can't be in the future")
+        bank_account = (d.get("bank_account") or "").strip()[:100]
+        if not bank_account:
+            raise ValueError("Enter the bank / account the money was deposited to")
+        location_id = d.get("location_id") or u["location_id"]
+        if u["role"] not in ALL_LOCATION_FINANCE_ROLES:
+            location_id = u["location_id"]
+        if not location_id or not conn.execute("SELECT 1 FROM locations WHERE id=?", (location_id,)).fetchone():
+            raise ValueError("Choose the location whose collections are being deposited")
+        cash = _money(d.get("cash_amount"), "Cash amount")
+        ids = list(dict.fromkeys(int(i) for i in (d.get("cheque_ids") or [])))
+        cheques = []
+        for i in ids:
+            ch = conn.execute("SELECT * FROM cheques WHERE id=?", (i,)).fetchone()
+            if not ch or ch["status"] != "ON_HAND":
+                raise ValueError(f"Cheque {ch['cheque_no'] if ch else i} is no longer on hand")
+            cheques.append(ch)
+        chq_total = round(sum(c["amount"] for c in cheques), 2)
+        if cash <= 0 and not cheques:
+            raise ValueError("Enter the cash amount and/or tick the cheques deposited")
+        no = next_number(conn, "DP", "bank_deposits", "deposit_no")
+        cur = conn.execute(
+            """INSERT INTO bank_deposits (deposit_no, deposit_date, location_id, bank_account, slip_no, cash_amount,
+                                          cheque_amount, total, user_id, notes) VALUES (?,?,?,?,?,?,?,?,?,?)""",
+            (no, deposit_date, location_id, bank_account, (d.get("slip_no") or "").strip()[:60] or None,
+             cash, chq_total, round(cash + chq_total, 2), u["id"], (d.get("notes") or "").strip()[:300] or None))
+        did = cur.lastrowid
+        for ch in cheques:
+            conn.execute("UPDATE cheques SET status='DEPOSITED', deposit_id=?, updated_at=datetime('now') WHERE id=?",
+                         (did, ch["id"]))
+        audit(conn, "CREATE", "BANK_DEPOSITS", did,
+              f"{no} to {bank_account} on {deposit_date}: cash {cash:.2f} + {len(cheques)} cheque(s) {chq_total:.2f}")
+        conn.commit()
+    except ValueError as e:
+        conn.rollback(); conn.close()
+        return jsonify(error=str(e)), 400
+    conn.close()
+    return jsonify(id=did, deposit_no=no), 201
+
+
+@app.post("/api/bank-deposits/<int:did>/cancel")
+@roles_or_module_required(*REMIT_ROLES, module="remittances")
+def cancel_bank_deposit(did):
+    reason = ((request.get_json(force=True) or {}).get("reason") or "").strip()
+    if not reason:
+        return jsonify(error="Give the reason for cancelling"), 400
+    conn = get_db()
+    bd = conn.execute("SELECT * FROM bank_deposits WHERE id=?", (did,)).fetchone()
+    if not bd:
+        conn.close(); return jsonify(error="Not found"), 404
+    if bd["status"] == "CANCELLED":
+        conn.close(); return jsonify(error="Already cancelled"), 400
+    done = conn.execute("SELECT COUNT(*) n FROM cheques WHERE deposit_id=? AND status IN ('CLEARED','BOUNCED')",
+                        (did,)).fetchone()["n"]
+    if done:
+        conn.close()
+        return jsonify(error="Some cheques in this deposit are already cleared / bounced — undo those first"), 400
+    conn.execute("UPDATE cheques SET status='ON_HAND', deposit_id=NULL, updated_at=datetime('now') WHERE deposit_id=?", (did,))
+    conn.execute("UPDATE bank_deposits SET status='CANCELLED', cancelled_at=datetime('now'), cancelled_by=?, cancel_reason=? "
+                 "WHERE id=?", (session["user"]["id"], reason[:300], did))
+    audit(conn, "CANCEL", "BANK_DEPOSITS", did, f"{bd['deposit_no']} cancelled: {reason}")
+    conn.commit()
+    conn.close()
+    return jsonify(ok=True)
+
+
+# ----- other cash transactions
+
+@app.get("/api/cash-transactions")
+@roles_or_module_required(*REMIT_ROLES, module="remittances")
+def list_cash_transactions():
+    u = session["user"]
+    try:
+        date_from, date_to = _date_range_args()
+    except ValueError as e:
+        return jsonify(error=str(e)), 400
+    where, prm = ["t.txn_date BETWEEN ? AND ?"], [date_from, date_to]
+    loc = _remit_location(u, request.args.get("location_id", type=int))
+    if loc:
+        where.append("t.location_id=?"); prm.append(loc)
+    conn = get_db()
+    rows = conn.execute(
+        f"""SELECT t.*, l.name location_name, uu.name user_name FROM cash_transactions t
+            LEFT JOIN locations l ON l.id=t.location_id LEFT JOIN users uu ON uu.id=t.user_id
+            WHERE {' AND '.join(where)} ORDER BY t.txn_date DESC, t.id DESC""", prm).fetchall()
+    conn.close()
+    return jsonify(transactions=[dict(r) | {"type_label": CASH_TXN_TYPES.get(r["txn_type"], ("", r["txn_type"]))[1]}
+                                 for r in rows],
+                   types=[{"key": k, "direction": v[0], "label": v[1]} for k, v in CASH_TXN_TYPES.items()])
+
+
+@app.post("/api/cash-transactions")
+@roles_or_module_required(*REMIT_ROLES, module="remittances")
+def create_cash_transaction():
+    u = session["user"]
+    d = request.get_json(force=True) or {}
+    conn = get_db()
+    try:
+        txn_date = str(_parse_date(d.get("txn_date"), "Date"))
+        if txn_date > datetime.now().strftime("%Y-%m-%d"):
+            raise ValueError("The date can't be in the future")
+        t = d.get("txn_type")
+        if t not in CASH_TXN_TYPES:
+            raise ValueError("Choose the type of transaction")
+        amount = _money(d.get("amount"), "Amount", allow_zero=False)
+        desc = (d.get("description") or "").strip()[:300]
+        if not desc:
+            raise ValueError("Enter a description (what it was for / who received it)")
+        location_id = d.get("location_id") or u["location_id"]
+        if u["role"] not in ALL_LOCATION_FINANCE_ROLES:
+            location_id = u["location_id"]
+        if not location_id or not conn.execute("SELECT 1 FROM locations WHERE id=?", (location_id,)).fetchone():
+            raise ValueError("Choose the location")
+        no = next_number(conn, "CT", "cash_transactions", "txn_no")
+        cur = conn.execute(
+            """INSERT INTO cash_transactions (txn_no, txn_date, location_id, txn_type, direction, amount, description,
+                                              reference, user_id) VALUES (?,?,?,?,?,?,?,?,?)""",
+            (no, txn_date, location_id, t, CASH_TXN_TYPES[t][0], amount, desc,
+             (d.get("reference") or "").strip()[:80] or None, u["id"]))
+        audit(conn, "CREATE", "CASH_TRANSACTIONS", cur.lastrowid,
+              f"{no} {CASH_TXN_TYPES[t][1]} {CASH_TXN_TYPES[t][0]} {amount:.2f}: {desc}")
+        conn.commit()
+    except ValueError as e:
+        conn.rollback(); conn.close()
+        return jsonify(error=str(e)), 400
+    conn.close()
+    return jsonify(ok=True, txn_no=no), 201
+
+
+@app.post("/api/cash-transactions/<int:tid>/cancel")
+@roles_or_module_required(*REMIT_ROLES, module="remittances")
+def cancel_cash_transaction(tid):
+    reason = ((request.get_json(force=True) or {}).get("reason") or "").strip()
+    if not reason:
+        return jsonify(error="Give the reason for cancelling"), 400
+    conn = get_db()
+    t = conn.execute("SELECT * FROM cash_transactions WHERE id=?", (tid,)).fetchone()
+    if not t:
+        conn.close(); return jsonify(error="Not found"), 404
+    if t["status"] == "CANCELLED":
+        conn.close(); return jsonify(error="Already cancelled"), 400
+    conn.execute("UPDATE cash_transactions SET status='CANCELLED', cancelled_at=datetime('now'), cancelled_by=?, "
+                 "cancel_reason=? WHERE id=?", (session["user"]["id"], reason[:300], tid))
+    audit(conn, "CANCEL", "CASH_TRANSACTIONS", tid, f"{t['txn_no']} cancelled: {reason}")
+    conn.commit()
+    conn.close()
+    return jsonify(ok=True)
+
+
+# ----- reconciliation (check and balance)
+
+def _cash_on_hand(conn, as_of, location_id=None):
+    """Cash held (not yet in the bank) at the end of `as_of`: cash remitted
+    + other cash in - other cash out - cash deposited, all to date."""
+    lf = " AND location_id=?" if location_id else ""
+    p = [as_of] + ([location_id] if location_id else [])
+    remitted = conn.execute(
+        f"""SELECT COALESCE(SUM(l.amount),0) FROM remittance_lines l JOIN remittances r ON r.id=l.remittance_id
+            WHERE r.status='RECEIVED' AND lower(l.method)='cash' AND r.remit_date<=?{lf.replace('location_id', 'r.location_id')}""",
+        p).fetchone()[0]
+    cin = conn.execute(f"SELECT COALESCE(SUM(amount),0) FROM cash_transactions WHERE status='POSTED' AND direction='IN' "
+                       f"AND txn_date<=?{lf}", p).fetchone()[0]
+    cout = conn.execute(f"SELECT COALESCE(SUM(amount),0) FROM cash_transactions WHERE status='POSTED' AND direction='OUT' "
+                        f"AND txn_date<=?{lf}", p).fetchone()[0]
+    dep = conn.execute(f"SELECT COALESCE(SUM(cash_amount),0) FROM bank_deposits WHERE status='DEPOSITED' "
+                       f"AND deposit_date<=?{lf}", p).fetchone()[0]
+    return round(remitted + cin - cout - dep, 2)
+
+
+def _ar_balance(conn, as_of, location_id=None):
+    """Receivables outstanding at the end of `as_of`: invoices dated up to
+    then, less every payment on them made up to then (voided sales left out)."""
+    lf, lp = (" AND s.location_id=?", [location_id]) if location_id else ("", [])
+    charged = conn.execute(
+        f"""SELECT COALESCE(SUM(r.amount),0) FROM receivables r JOIN sales s ON s.id=r.sale_id
+            WHERE s.status='COMPLETED' AND r.invoice_date<=?{lf}""", [as_of] + lp).fetchone()[0]
+    paid = conn.execute(
+        f"""SELECT COALESCE(SUM(p.amount),0) FROM payments p JOIN sales s ON s.id=p.sale_id
+            WHERE s.status='COMPLETED' AND EXISTS (SELECT 1 FROM receivables r WHERE r.sale_id=s.id)
+              AND date(p.ts)<=date(?){lf}""", [as_of] + lp).fetchone()[0]
+    return round(charged - paid, 2)
+
+
+def build_reconciliation(conn, u, date_from, date_to, location_id=None):
+    sync_cheques(conn)
+    conn.commit()
+    loc = _remit_location(u, location_id)
+    day_before = str(_parse_date(date_from, "from") - timedelta(days=1))
+    users = {r["id"]: r["name"] for r in conn.execute("SELECT id, name FROM users")}
+
+    # 1. Collections vs remittances, per staff per day.
+    col = _collected(conn, date_from, date_to, None, loc)
+    rem = _remitted(conn, date_from, date_to, None, loc)
+    days = {}
+    for r in col:
+        k = (r["d"], r["user_id"])
+        x = days.setdefault(k, {"collected": 0.0, "remitted": 0.0, "remittances": 0, "cash_collected": 0.0,
+                                "noncash_collected": 0.0})
+        x["collected"] += r["amount"]
+        x["cash_collected" if r["method"].lower() == "cash" else "noncash_collected"] += r["amount"]
+    for r in rem:
+        k = (r["d"], r["user_id"])
+        x = days.setdefault(k, {"collected": 0.0, "remitted": 0.0, "remittances": 0, "cash_collected": 0.0,
+                                "noncash_collected": 0.0})
+        x["remitted"] += r["amount"]
+        x["remittances"] = max(x["remittances"], r["n"])
+    staff_days = []
+    for (d, uid), x in sorted(days.items(), key=lambda kv: (kv[0][0], users.get(kv[0][1], ""))):
+        variance = round(x["remitted"] - x["collected"], 2)
+        status = ("NOT REMITTED" if not x["remittances"] else
+                  "BALANCED" if abs(variance) < 0.01 else "SHORT" if variance < 0 else "OVER")
+        staff_days.append({"date": d, "user_id": uid, "staff": users.get(uid, "—"),
+                           "collected": round(x["collected"], 2), "cash_collected": round(x["cash_collected"], 2),
+                           "noncash_collected": round(x["noncash_collected"], 2),
+                           "remitted": round(x["remitted"], 2), "variance": variance, "status": status})
+    by_method = {}
+    for r in col:
+        m = by_method.setdefault(r["method"], {"method": r["method"], "collected": 0.0, "remitted": 0.0,
+                                               "covered": 0.0})
+        m["collected"] += r["amount"]
+    for r in rem:
+        m = by_method.setdefault(r["method"], {"method": r["method"], "collected": 0.0, "remitted": 0.0,
+                                               "covered": 0.0})
+        m["remitted"] += r["amount"]
+        m["covered"] += r["expected"]
+    methods = []
+    for m in sorted(by_method.values(), key=lambda m: -m["collected"]):
+        methods.append({"method": m["method"], "collected": round(m["collected"], 2), "remitted": round(m["remitted"], 2),
+                        "variance": round(m["remitted"] - m["covered"], 2),
+                        "unremitted": round(m["collected"] - m["covered"], 2)})
+    mt = {k: round(sum(m[k] for m in methods), 2) for k in ("collected", "remitted", "variance", "unremitted")}
+
+    # 2. Cash on hand (cash fund not yet deposited).
+    lf, lp = (" AND location_id=?", [loc]) if loc else ("", [])
+    rng = [date_from, date_to]
+    cash_remitted = conn.execute(
+        f"""SELECT COALESCE(SUM(l.amount),0) FROM remittance_lines l JOIN remittances r ON r.id=l.remittance_id
+            WHERE r.status='RECEIVED' AND lower(l.method)='cash' AND r.remit_date BETWEEN ? AND ?
+            {lf.replace('location_id', 'r.location_id')}""", rng + lp).fetchone()[0]
+    txns = conn.execute(
+        f"""SELECT txn_type, direction, COALESCE(SUM(amount),0) a, COUNT(*) n FROM cash_transactions
+            WHERE status='POSTED' AND txn_date BETWEEN ? AND ?{lf} GROUP BY txn_type, direction""", rng + lp).fetchall()
+    cash_deposited = conn.execute(
+        f"SELECT COALESCE(SUM(cash_amount),0) FROM bank_deposits WHERE status='DEPOSITED' AND deposit_date BETWEEN ? AND ?{lf}",
+        rng + lp).fetchone()[0]
+    cash = {
+        "beginning": _cash_on_hand(conn, day_before, loc),
+        "remitted": round(cash_remitted, 2),
+        "other_in": [{"type": CASH_TXN_TYPES.get(t["txn_type"], ("", t["txn_type"]))[1], "amount": round(t["a"], 2),
+                      "count": t["n"]} for t in txns if t["direction"] == "IN"],
+        "other_out": [{"type": CASH_TXN_TYPES.get(t["txn_type"], ("", t["txn_type"]))[1], "amount": round(t["a"], 2),
+                       "count": t["n"]} for t in txns if t["direction"] == "OUT"],
+        "deposited": round(cash_deposited, 2),
+        "ending": _cash_on_hand(conn, date_to, loc),
+    }
+
+    # 3. Cheques.
+    clf, clp = (" AND ch.location_id=?", [loc]) if loc else ("", [])
+
+    def chq(sql, prm):
+        r = conn.execute(f"SELECT COUNT(*) n, COALESCE(SUM(ch.amount),0) a FROM cheques ch "
+                         f"LEFT JOIN bank_deposits bd ON bd.id=ch.deposit_id WHERE {sql}{clf}", prm + clp).fetchone()
+        return {"count": r["n"], "amount": round(r["a"], 2)}
+
+    def on_hand(as_of):
+        return chq("ch.status!='CANCELLED' AND ch.received_date<=? AND NOT (ch.deposit_id IS NOT NULL AND bd.deposit_date<=?)"
+                   " AND NOT (ch.status='BOUNCED' AND ch.deposit_id IS NULL AND ch.bounced_date<=?)",
+                   [as_of, as_of, as_of])
+    cheques = {
+        "on_hand_beginning": on_hand(day_before),
+        "received": chq("ch.status!='CANCELLED' AND ch.received_date BETWEEN ? AND ?", rng),
+        "deposited": chq("ch.deposit_id IS NOT NULL AND bd.status='DEPOSITED' AND bd.deposit_date BETWEEN ? AND ?", rng),
+        "cleared": chq("ch.status='CLEARED' AND ch.cleared_date BETWEEN ? AND ?", rng),
+        "bounced": chq("ch.status='BOUNCED' AND ch.bounced_date BETWEEN ? AND ?", rng),
+        "on_hand_ending": on_hand(date_to),
+        "open": _cheque_rows(conn, "ch.status IN ('ON_HAND','DEPOSITED')" + clf, clp),
+        "bounced_list": _cheque_rows(conn, "ch.status='BOUNCED' AND ch.bounced_date BETWEEN ? AND ?" + clf, rng + clp),
+    }
+
+    # 4. Sales and receivables roll-forward.
+    slf, slp = (" AND s.location_id=?", [loc]) if loc else ("", [])
+    s = conn.execute(
+        f"""SELECT COUNT(*) n, COALESCE(SUM(s.total),0) total, COALESCE(SUM(s.withholding_tax),0) wht,
+                   COALESCE(SUM(CASE WHEN s.sale_type='CASH' THEN s.total END),0) cash_sales,
+                   COALESCE(SUM(CASE WHEN s.sale_type='CREDIT' THEN s.total END),0) credit_sales
+            FROM sales s WHERE s.status='COMPLETED' AND s.is_opening_balance=0
+              AND date(s.ts) BETWEEN date(?) AND date(?){slf}""", rng + slp).fetchone()
+    paid_at_sale = conn.execute(
+        f"""SELECT COALESCE(SUM(p.amount),0) FROM payments p JOIN sales s ON s.id=p.sale_id
+            WHERE s.status='COMPLETED' AND s.is_opening_balance=0 AND p.payment_source='SALE'
+              AND date(s.ts) BETWEEN date(?) AND date(?){slf}""", rng + slp).fetchone()[0]
+    charged = conn.execute(
+        f"""SELECT COALESCE(SUM(r.amount),0) - COALESCE(SUM((SELECT COALESCE(SUM(p.amount),0) FROM payments p
+                     WHERE p.sale_id=s.id AND p.payment_source='SALE')),0)
+            FROM receivables r JOIN sales s ON s.id=r.sale_id
+            WHERE s.status='COMPLETED' AND s.is_opening_balance=0
+              AND date(s.ts) BETWEEN date(?) AND date(?){slf}""", rng + slp).fetchone()[0]
+    sales = {"count": s["n"], "total": round(s["total"], 2), "cash_sales": round(s["cash_sales"], 2),
+             "credit_sales": round(s["credit_sales"], 2), "wht": round(s["wht"], 2),
+             "paid_at_sale": round(paid_at_sale, 2), "charged_to_accounts": round(charged, 2)}
+    sales["unexplained"] = round(sales["total"] - sales["wht"] - sales["paid_at_sale"] - sales["charged_to_accounts"], 2)
+
+    new_inv = conn.execute(
+        f"""SELECT COALESCE(SUM(CASE WHEN s.is_opening_balance=0 THEN r.amount END),0) sales,
+                   COALESCE(SUM(CASE WHEN s.is_opening_balance=1 AND s.sale_no LIKE 'BC-%' THEN r.amount END),0) bounced,
+                   COALESCE(SUM(CASE WHEN s.is_opening_balance=1 AND s.sale_no NOT LIKE 'BC-%' THEN r.amount END),0) arrears
+            FROM receivables r JOIN sales s ON s.id=r.sale_id
+            WHERE s.status='COMPLETED' AND r.invoice_date BETWEEN ? AND ?{slf}""", rng + slp).fetchone()
+    ar_pay = conn.execute(
+        f"""SELECT COALESCE(SUM(CASE WHEN p.payment_source='SALE' THEN p.amount END),0) at_sale,
+                   COALESCE(SUM(CASE WHEN p.payment_source!='SALE' THEN p.amount END),0) collections
+            FROM payments p JOIN sales s ON s.id=p.sale_id
+            WHERE s.status='COMPLETED' AND EXISTS (SELECT 1 FROM receivables r WHERE r.sale_id=s.id)
+              AND date(p.ts) BETWEEN date(?) AND date(?){slf}""", rng + slp).fetchone()
+    ar = {
+        "beginning": _ar_balance(conn, day_before, loc),
+        "new_sales": round(new_inv["sales"], 2), "new_bounced": round(new_inv["bounced"], 2),
+        "new_arrears": round(new_inv["arrears"], 2),
+        "paid_at_sale": round(ar_pay["at_sale"], 2), "collections": round(ar_pay["collections"], 2),
+        "ending": _ar_balance(conn, date_to, loc),
+    }
+    ar["computed_ending"] = round(ar["beginning"] + ar["new_sales"] + ar["new_bounced"] + ar["new_arrears"]
+                                  - ar["paid_at_sale"] - ar["collections"], 2)
+    if date_to >= datetime.now().strftime("%Y-%m-%d"):
+        ar["per_receivables"] = round(conn.execute(
+            f"""SELECT COALESCE(SUM(r.balance),0) FROM receivables r JOIN sales s ON s.id=r.sale_id
+                WHERE s.status='COMPLETED'{slf}""", slp).fetchone()[0], 2)
+
+    # 5. Things to look into.
+    alerts = []
+    for sd in staff_days:
+        if sd["status"] == "NOT REMITTED":
+            alerts.append(f"{sd['date']}: {sd['staff']} collected {sd['collected']:,.2f} — not yet remitted")
+        elif sd["status"] in ("SHORT", "OVER"):
+            alerts.append(f"{sd['date']}: {sd['staff']} remittance {sd['status'].lower()} by {abs(sd['variance']):,.2f}")
+    for c in conn.execute(
+            f"""SELECT ch.cheque_no, ch.amount, ch.status FROM cheques ch LEFT JOIN payments p ON p.id=ch.payment_id
+                LEFT JOIN sales s ON s.id=p.sale_id
+                WHERE ch.status IN ('DEPOSITED','CLEARED') AND (p.id IS NULL OR s.status!='COMPLETED'){clf}""", clp):
+        alerts.append(f"Cheque {c['cheque_no'] or '-'} ({c['amount']:,.2f}) is {c['status'].lower()} but its payment "
+                      "was removed or the sale voided — check it")
+    if cash["ending"] < -0.009:
+        alerts.append(f"Cash on hand is negative ({cash['ending']:,.2f}): more was deposited / spent than was remitted")
+    today = datetime.now().strftime("%Y-%m-%d")
+    stale = [c for c in cheques["open"] if c["status"] == "ON_HAND" and c["cheque_date"] and c["cheque_date"] <= today]
+    if stale:
+        alerts.append(f"{len(stale)} cheque(s) on hand are already due ({sum(c['amount'] for c in stale):,.2f}) — deposit them")
+    if abs(sales["unexplained"]) > 0.009:
+        alerts.append(f"Sales vs payments + charges differ by {sales['unexplained']:,.2f} "
+                      "(usually change typed in as payment, or a sale edited after payment)")
+    if "per_receivables" in ar and abs(ar["per_receivables"] - ar["ending"]) > 0.009:
+        alerts.append(f"Receivables balance ({ar['per_receivables']:,.2f}) differs from the computed ending AR "
+                      f"({ar['ending']:,.2f}) by {ar['per_receivables'] - ar['ending']:,.2f}")
+
+    location_name = None
+    if loc:
+        row = conn.execute("SELECT name FROM locations WHERE id=?", (loc,)).fetchone()
+        location_name = row["name"] if row else None
+    return {"from": date_from, "to": date_to, "location_id": loc, "location_name": location_name or "All locations",
+            "staff_days": staff_days, "methods": methods, "method_totals": mt, "cash": cash, "cheques": cheques,
+            "sales": sales, "ar": ar, "alerts": alerts, "generated_by": u["name"]}
+
+
+@app.get("/api/reports/reconciliation")
+@roles_or_module_required(*REMIT_ROLES, module="remittances")
+def reconciliation_report():
+    try:
+        date_from, date_to = _date_range_args()
+    except ValueError as e:
+        return jsonify(error=str(e)), 400
+    conn = get_db()
+    data = build_reconciliation(conn, session["user"], date_from, date_to, request.args.get("location_id", type=int))
+    conn.close()
+    return jsonify(data)
+
+
+def _reconciliation_tables(d):
+    f2 = lambda v: round(float(v or 0), 2)
+    t = []
+    t.append(("Collections vs Remittance (by method)", ["Method", "Collected", "Remitted", "Over/(Short)", "Not yet remitted"],
+              [[m["method"], f2(m["collected"]), f2(m["remitted"]), f2(m["variance"]), f2(m["unremitted"])] for m in d["methods"]]
+              + [["TOTAL", f2(d["method_totals"]["collected"]), f2(d["method_totals"]["remitted"]),
+                  f2(d["method_totals"]["variance"]), f2(d["method_totals"]["unremitted"])]]))
+    t.append(("Remittance per Staff per Day", ["Date", "Staff", "Collected", "Cash", "Non-cash", "Remitted", "Over/(Short)", "Status"],
+              [[s["date"], s["staff"], f2(s["collected"]), f2(s["cash_collected"]), f2(s["noncash_collected"]),
+                f2(s["remitted"]), f2(s["variance"]), s["status"]] for s in d["staff_days"]]))
+    c = d["cash"]
+    rows = [["Beginning cash on hand", f2(c["beginning"])], ["Add: Cash remitted", f2(c["remitted"])]]
+    rows += [[f"Add: {x['type']}", f2(x["amount"])] for x in c["other_in"]]
+    rows += [[f"Less: {x['type']}", f2(-x["amount"])] for x in c["other_out"]]
+    rows += [["Less: Cash deposited to bank", f2(-c["deposited"])], ["TOTAL — Ending cash on hand", f2(c["ending"])]]
+    t.append(("Cash on Hand", ["Item", "Amount"], rows))
+    ch = d["cheques"]
+    t.append(("Cheques", ["Item", "Count", "Amount"], [
+        ["Undeposited cheques — beginning", ch["on_hand_beginning"]["count"], f2(ch["on_hand_beginning"]["amount"])],
+        ["Received", ch["received"]["count"], f2(ch["received"]["amount"])],
+        ["Deposited", ch["deposited"]["count"], f2(ch["deposited"]["amount"])],
+        ["Cleared", ch["cleared"]["count"], f2(ch["cleared"]["amount"])],
+        ["Bounced", ch["bounced"]["count"], f2(ch["bounced"]["amount"])],
+        ["TOTAL — Undeposited cheques, ending", ch["on_hand_ending"]["count"], f2(ch["on_hand_ending"]["amount"])]]))
+    t.append(("Open Cheques (on hand / deposited, not cleared)",
+              ["Cheque #", "Bank", "Cheque date", "Customer", "Sale / Invoice", "Status", "Deposit", "Amount"],
+              [[x["cheque_no"] or "-", x["bank"] or "-", x["cheque_date"] or "-", x["customer_name"],
+                x["invoice_no"] or x["sale_no"] or "-", x["status"].replace("_", " ") + (" (PDC)" if x["post_dated"] else ""),
+                x["deposit_no"] or "-", f2(x["amount"])] for x in ch["open"]]
+              + [["TOTAL", "", "", "", "", "", "", f2(sum(x["amount"] for x in ch["open"]))]]))
+    s = d["sales"]
+    t.append(("Sales Check", ["Item", "Amount"], [
+        [f"Total sales ({s['count']})", f2(s["total"])], ["  Cash sales", f2(s["cash_sales"])],
+        ["  Credit / terms sales", f2(s["credit_sales"])], ["Less: 1% withholding tax", f2(-s["wht"])],
+        ["Less: Received at POS", f2(-s["paid_at_sale"])], ["Less: Charged to customer accounts", f2(-s["charged_to_accounts"])],
+        ["TOTAL — Unexplained difference", f2(s["unexplained"])]]))
+    a = d["ar"]
+    rows = [["Beginning receivables", f2(a["beginning"])], ["Add: New invoices (sales / billings)", f2(a["new_sales"])],
+            ["Add: Bounced cheques re-charged", f2(a["new_bounced"])], ["Add: Previous arrears uploaded", f2(a["new_arrears"])],
+            ["Less: Paid at time of sale (down payments)", f2(-a["paid_at_sale"])],
+            ["Less: Collections on receivables", f2(-a["collections"])],
+            ["TOTAL — Ending receivables", f2(a["ending"])]]
+    if "per_receivables" in a:
+        rows.append(["Outstanding per Receivables page", f2(a["per_receivables"])])
+    t.append(("Receivables Roll-forward", ["Item", "Amount"], rows))
+    return t
+
+
+@app.get("/api/reports/reconciliation/export")
+@roles_or_module_required(*REMIT_ROLES, module="remittances")
+def export_reconciliation_report():
+    try:
+        date_from, date_to = _date_range_args()
+    except ValueError as e:
+        return jsonify(error=str(e)), 400
+    conn = get_db()
+    data = build_reconciliation(conn, session["user"], date_from, date_to, request.args.get("location_id", type=int))
+    conn.close()
+    title = "Sales, Collections & Deposits Reconciliation"
+    subtitle = f"{data['location_name']} · {date_from} to {date_to} · generated by {data['generated_by']}"
+    tables = _reconciliation_tables(data)
+    fname = f"reconciliation-{date_from}-to-{date_to}"
+    if request.args.get("format") == "xlsx":
+        if data["alerts"]:
+            tables.append(("To Check", ["Item"], [[a] for a in data["alerts"]]))
+        return sections_xlsx_response(tables, fname + ".xlsx", title=f"{title} — {subtitle}")
+    return sections_pdf_response(title, subtitle, tables, fname + ".pdf",
+                                 notes=(["TO CHECK:"] + data["alerts"]) if data["alerts"] else
+                                 ["Everything balances for this period."])
 
 
 # ---------------------------------------------------------------- users (admin)

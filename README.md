@@ -32,6 +32,26 @@ model maps cleanly onto Postgres+Prisma if/when you want to migrate.
 
 ## What's new in this update
 
+- **Remittance & Deposits: check and balance of sales, collections and receivables.** New page under
+  *Customers & Money* (Accounting, Manager, Admin / Operation Head; module *Remittance & Deposits* in Manage Roles).
+  - **Remittances:** Accounting receives what each staff member turns over for a collection date. The system shows
+    the **Expected** amount per payment method (Cash, GCash, Cheque, ...) from the payments recorded — same as that
+    staff member's End of Day report — so any **Short / Over** shows right away (a note is required when it doesn't
+    balance). Optional bill-and-coin cash count. Printable **Remittance Slip** with signature lines. *To follow up*
+    lists every staff-day not yet remitted or short.
+  - **Cheques:** every payment by Cheque (POS or Receivables) goes into the cheque register automatically:
+    **On hand → Deposited → Cleared / Bounced**, with bank, cheque date and PDC flag. Receivables → Record Payment
+    now asks for the bank and cheque date. A **bounced** cheque puts the amount back on the customer's account as a
+    new receivable (**BC-…**, shown as *BOUNCED CHEQUE* on the SOA and Receivables); **Undo** removes it while unpaid.
+  - **Bank Deposits:** cash and the cheques taken to the bank (bank / account, deposit slip #). Shows the cash on hand.
+  - **Other Cash Transactions:** expenses paid from collections, cash advances, refunds, turnover to the owner,
+    change fund, other income — so the cash on hand stays balanced.
+  - **Reconciliation** (date range, location; Print / PDF / Excel): collections vs remittances per method and per
+    staff per day, cash on hand (beginning + remitted ± other − deposited = ending), cheques (undeposited beginning,
+    received, deposited, cleared, bounced, open list), a **Sales Check** (sales − WHT − received at POS − charged to
+    accounts should be 0) and a **Receivables roll-forward** (beginning + new invoices + bounced cheques + arrears −
+    payments = ending, compared with the Receivables page), plus a *To check* list of everything that doesn't balance.
+  Every save / cancel is in the Audit Log; nothing is deleted (cancel with a reason instead).
 - **Client Map: the delivery team pins each client's location; Admin sees every client on a map.**
   - **Pin Client Location** (new page, phone): the delivery team searches the client and presses **📍 Pin here**
     while standing at the client's place. The phone's GPS (best fix over ~20 seconds, with accuracy shown) is saved

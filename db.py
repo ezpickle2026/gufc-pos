@@ -564,6 +564,97 @@ CREATE TABLE IF NOT EXISTS pending_sales (
     cancelled_by INTEGER REFERENCES users(id),
     cancel_reason TEXT
 );
+
+-- Remittance & Deposits: check and balance of the money collected in the
+-- POS / receivables against what was turned over, deposited and spent.
+CREATE TABLE IF NOT EXISTS remittances (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    remittance_no TEXT UNIQUE NOT NULL,
+    ts TEXT DEFAULT (datetime('now')),
+    collection_date TEXT NOT NULL,
+    remit_date TEXT NOT NULL,
+    location_id INTEGER REFERENCES locations(id),
+    remitted_by INTEGER REFERENCES users(id),
+    received_by INTEGER REFERENCES users(id),
+    expected_total REAL NOT NULL DEFAULT 0,
+    amount_total REAL NOT NULL DEFAULT 0,
+    cash_count TEXT,
+    notes TEXT,
+    status TEXT NOT NULL DEFAULT 'RECEIVED' CHECK(status IN ('RECEIVED','CANCELLED')),
+    cancelled_at TEXT,
+    cancelled_by INTEGER REFERENCES users(id),
+    cancel_reason TEXT
+);
+
+CREATE TABLE IF NOT EXISTS remittance_lines (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    remittance_id INTEGER NOT NULL REFERENCES remittances(id),
+    method TEXT NOT NULL,
+    expected REAL NOT NULL DEFAULT 0,
+    amount REAL NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS bank_deposits (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    deposit_no TEXT UNIQUE NOT NULL,
+    ts TEXT DEFAULT (datetime('now')),
+    deposit_date TEXT NOT NULL,
+    location_id INTEGER REFERENCES locations(id),
+    bank_account TEXT NOT NULL,
+    slip_no TEXT,
+    cash_amount REAL NOT NULL DEFAULT 0,
+    cheque_amount REAL NOT NULL DEFAULT 0,
+    total REAL NOT NULL DEFAULT 0,
+    user_id INTEGER REFERENCES users(id),
+    notes TEXT,
+    status TEXT NOT NULL DEFAULT 'DEPOSITED' CHECK(status IN ('DEPOSITED','CANCELLED')),
+    cancelled_at TEXT,
+    cancelled_by INTEGER REFERENCES users(id),
+    cancel_reason TEXT
+);
+
+-- One row per cheque received (POS sale or receivable collection). Kept in
+-- step with the payments table: payment_id has no foreign key on purpose,
+-- so editing a sale's payments is never blocked by its cheque.
+CREATE TABLE IF NOT EXISTS cheques (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    payment_id INTEGER UNIQUE,
+    sale_id INTEGER,
+    customer_id INTEGER,
+    location_id INTEGER,
+    received_date TEXT,
+    cheque_no TEXT,
+    bank TEXT,
+    cheque_date TEXT,
+    amount REAL NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'ON_HAND'
+        CHECK(status IN ('ON_HAND','DEPOSITED','CLEARED','BOUNCED','CANCELLED')),
+    deposit_id INTEGER,
+    cleared_date TEXT,
+    bounced_date TEXT,
+    bounce_reason TEXT,
+    bounce_receivable_id INTEGER,
+    notes TEXT,
+    updated_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS cash_transactions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    txn_no TEXT UNIQUE NOT NULL,
+    ts TEXT DEFAULT (datetime('now')),
+    txn_date TEXT NOT NULL,
+    location_id INTEGER REFERENCES locations(id),
+    txn_type TEXT NOT NULL,
+    direction TEXT NOT NULL CHECK(direction IN ('IN','OUT')),
+    amount REAL NOT NULL,
+    description TEXT NOT NULL,
+    reference TEXT,
+    user_id INTEGER REFERENCES users(id),
+    status TEXT NOT NULL DEFAULT 'POSTED' CHECK(status IN ('POSTED','CANCELLED')),
+    cancelled_at TEXT,
+    cancelled_by INTEGER REFERENCES users(id),
+    cancel_reason TEXT
+);
 """
 
 
@@ -593,7 +684,7 @@ MODULE_KEYS = [
     "booked_orders", "incident_reports", "commercial_deliveries",
     "eod_report", "receivables_summary", "customer_growth",
     "stock_import", "sales_targets", "driver_deliveries", "delivery_assign",
-    "client_pin", "client_map",
+    "client_pin", "client_map", "remittances",
 ]
 
 # Roles with Admin-level access. OPERATION_HEAD can do everything Admin can
@@ -608,11 +699,11 @@ DEFAULT_ROLE_PERMISSIONS = {
         "inventory_ledger", "cylinder_deposits", "hauling", "vehicles",
         "employees", "staff_schedule", "kpi", "reports", "audit",
         "booked_orders", "incident_reports", "commercial_deliveries", "eod_report",
-        "customer_growth", "sales_targets",
+        "customer_growth", "sales_targets", "remittances",
     ],
     "ACCOUNTING": [
         "dashboard", "sales", "customers", "receivables", "reports", "eod_report",
-        "receivables_summary", "customer_growth", "commercial_deliveries",
+        "receivables_summary", "customer_growth", "commercial_deliveries", "remittances",
     ],
     "ATTENDANT": [
         "dashboard", "pos", "sales", "customers", "receivables", "inventory",
@@ -1196,6 +1287,22 @@ def migrate_schema():
                      ("area_lat", "REAL"), ("area_lng", "REAL")):
         if not _column_exists(conn, "customers", col):
             conn.execute(f"ALTER TABLE customers ADD COLUMN {col} {typ}")
+    conn.commit()
+
+    # 40. Remittance & Deposits (sales remittance, cheque register, bank
+    #     deposits, other cash transactions, reconciliation). Given by default
+    #     to Accounting and Manager; Admin / Operation Head always have it.
+    MIGRATION_KEY = "remittances_module"
+    if not conn.execute("SELECT 1 FROM schema_migrations WHERE migration_key=?", (MIGRATION_KEY,)).fetchone():
+        for role_name in ("ACCOUNTING", "MANAGER"):
+            if conn.execute("SELECT 1 FROM roles WHERE name=?", (role_name,)).fetchone():
+                conn.execute("INSERT OR IGNORE INTO role_permissions (role_name, module_key) VALUES (?, 'remittances')",
+                             (role_name,))
+        conn.execute("INSERT INTO schema_migrations (migration_key) VALUES (?)", (MIGRATION_KEY,))
+        conn.commit()
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_cheques_status ON cheques(status)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_remit_lookup ON remittances(collection_date, remitted_by)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_payments_ts ON payments(ts)")
     conn.commit()
 
     conn.close()
