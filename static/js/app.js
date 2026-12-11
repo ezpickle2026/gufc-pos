@@ -70,6 +70,7 @@ const NAV = [
   { section: "Customers & Money" },
   { id: "customers", label: "Customers", icon: "\u{1F465}", module: "customers" },
   { id: "receivables", label: "Receivables", icon: "\u{1F4B0}", module: "receivables" },
+  { id: "remittances", label: "Remittance & Deposits", icon: "\u{1F3E6}", module: "remittances" },
   { id: "cylinder_deposits", label: "Cylinder Deposits", icon: "\u{1F6E2}\uFE0F", module: "cylinder_deposits" },
   { id: "client_map", label: "Client Map", icon: "\u{1F5FA}\uFE0F", module: "client_map" },
 
@@ -188,7 +189,7 @@ function render() {
     commercial_deliveries: renderCommercialDeliveries, eod_report: renderEndOfDay,
     customer_growth: renderCustomerGrowth, sales_targets: renderSalesTargets, stock_import: renderStockImport,
     driver_deliveries: renderDriverDeliveries, delivery_assign: renderDeliveryAssign,
-    client_pin: renderClientPin, client_map: renderClientMap,
+    client_pin: renderClientPin, client_map: renderClientMap, remittances: renderRemittances,
   };
   (views[state.view] || renderDashboard)(c);
 }
@@ -2289,12 +2290,12 @@ async function renderReceivables(c) {
   <div id="recvCount" style="font-size:12.5px;color:var(--muted);margin-top:6px"></div>`;
   const rowHtml = r => `<tr>
       <td>${esc(r.invoice_no)}</td><td>${esc(r.customer_name)} (${r.account_no})</td>
-      <td>${r.is_opening_balance ? '<span class="badge gray">PREV. ARREARS</span>' : esc(r.sale_no)}</td>
+      <td>${r.is_opening_balance ? ((r.sale_no || "").startsWith("BC-") ? '<span class="badge danger">BOUNCED CHEQUE</span>' : '<span class="badge gray">PREV. ARREARS</span>') : esc(r.sale_no)}</td>
       <td>${r.invoice_date}</td><td>${r.due_date}</td><td>${money(r.amount)}</td><td>${money(r.paid)}</td><td>${money(r.balance)}</td>
       <td><span class="badge ${statusColor(r.status)}">${r.status}</span></td>
       <td style="display:flex;gap:6px">${r.balance > 0.009 ? `<button class="btn small green" onclick="payReceivable(${r.id}, ${r.balance}, ${r.sale_total || 0}, ${r.withholding_tax || 0})">Record Payment</button>` : ""}
         ${canEdit ? `<button class="btn small" onclick="editReceivable(${r.id})">Edit</button>` : ""}
-        ${canArrears && r.is_opening_balance && r.paid <= 0 ? `<button class="btn small danger" onclick="deleteArrears(${r.id})">Remove</button>` : ""}</td>
+        ${canArrears && r.is_opening_balance && r.paid <= 0 && !(r.sale_no || "").startsWith("BC-") ? `<button class="btn small danger" onclick="deleteArrears(${r.id})">Remove</button>` : ""}</td>
     </tr>`;
   function applyFilter() {
     const q = document.getElementById("recvSearch").value.trim().toLowerCase();
@@ -2489,10 +2490,19 @@ window.payReceivable = (id, balance, saleTotal = 0, existingWht = 0) => {
     <div class="field"><label>Payment Method</label>
       <select id="rMethod"><option>Cash</option><option>GCash</option><option>Bank Transfer</option><option>Maya</option><option>Cheque</option><option>Other</option></select></div>
     <div class="field"><label>Amount</label><input type="number" id="rAmount" value="${balance}" max="${balance}" min="0"></div>
-    <div class="field"><label>Reference #</label><input id="rRef"></div>
+    <div class="field"><label id="rRefLbl">Reference #</label><input id="rRef"></div>
+    <div id="rChequeBox" style="display:none" class="grid grid-2">
+      <div class="field"><label>Bank</label><input id="rChqBank" placeholder="e.g. BDO, BPI"></div>
+      <div class="field"><label>Cheque date</label><input type="date" id="rChqDate"></div></div>
     <div class="modal-actions"><button class="btn" onclick="closeModal()">Cancel</button>
       <button class="btn green" id="rSaveBtn">Save Payment</button></div>
   `, () => {
+    const methodSel = document.getElementById("rMethod");
+    methodSel.addEventListener("change", () => {
+      const chq = methodSel.value === "Cheque";
+      document.getElementById("rChequeBox").style.display = chq ? "" : "none";
+      document.getElementById("rRefLbl").textContent = chq ? "Cheque #" : "Reference #";
+    });
     const whtBox = document.getElementById("rWht");
     whtBox.addEventListener("change", () => {
       const due = whtBox.checked ? Math.round((balance - wht) * 100) / 100 : balance;
@@ -2510,6 +2520,8 @@ window.payReceivable = (id, balance, saleTotal = 0, existingWht = 0) => {
           method: document.getElementById("rMethod").value,
           reference: document.getElementById("rRef").value,
           withholding_tax: whtBox.checked,
+          cheque_bank: document.getElementById("rChqBank").value,
+          cheque_date: document.getElementById("rChqDate").value,
         }});
         closeModal(); toast("Payment recorded", "success"); renderReceivables(document.getElementById("content"));
       } catch (e) {}
@@ -5121,6 +5133,7 @@ async function renderRoles(c) {
       delivery_assign: "Assign Deliveries (50kg commercial deliveries to drivers)",
       client_pin: "Pin Client Location (delivery team pins the client's location by GPS)",
       client_map: "Client Map (all pinned clients on a map, colour per category)",
+      remittances: "Remittance & Deposits (remittances, cheques, bank deposits, other cash, reconciliation)",
     };
     openModal(`${locked ? "View" : "Edit"} Modules — ${name}`, `
       ${locked ? `<p style="color:var(--muted);font-size:13px">${name === "OPERATION_HEAD" ? "Operation Head always has full access to every module (everything except the System Reset)" : "Admin always has full access to every module"} — this can't be changed.</p>` : ""}
