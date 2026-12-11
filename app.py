@@ -6,6 +6,10 @@ import json
 import re
 import secrets
 import sqlite3
+import threading
+import time
+import urllib.parse
+import urllib.request
 from datetime import datetime, timedelta, timezone
 
 from flask import Flask, request, jsonify, session, send_from_directory, Response, g, has_request_context
@@ -8110,6 +8114,7 @@ def pin_customer_location(cid):
     conn.commit()
     row = conn.execute(CLIENT_PIN_SELECT + " WHERE c.id=?", (cid,)).fetchone()
     conn.close()
+    _geocode_customer_async(cid)
     return jsonify(_client_pin_out(row))
 
 
@@ -8155,6 +8160,167 @@ def customer_location_history(cid):
         x["pinned_at"] = _local_ts(r["pinned_at"])
         out.append(x)
     return jsonify(out)
+
+
+# ------------------------------------------------------------------ clients per area
+# The area of each pinned client (barangay / city-municipality / province) is
+# looked up once from the pin's coordinates on OpenStreetMap (Nominatim) and
+# kept on the customer. A moved pin is looked up again. Nominatim allows one
+# request per second, so lookups are spaced out.
+
+_GEOCODE_LOCK = threading.Lock()
+_GEOCODE_LAST = [0.0]
+GEOCODE_URL = os.environ.get("GEOCODE_URL", "https://nominatim.openstreetmap.org/reverse")
+GEOCODE_UA = os.environ.get("GEOCODE_USER_AGENT", "gufc-pos-client-map/1.0")
+AREA_PENDING_SQL = ("c.latitude IS NOT NULL AND (c.area_lat IS NULL OR c.area_lat != c.latitude "
+                    "OR c.area_lng != c.longitude)")
+
+
+def _pick(addr, *keys):
+    for k in keys:
+        v = (addr.get(k) or "").strip()
+        if v:
+            return v
+    return None
+
+
+def _reverse_geocode(lat, lng):
+    """(barangay, city, province) of a point. Raises on network errors."""
+    qs = urllib.parse.urlencode({"format": "jsonv2", "lat": lat, "lon": lng, "zoom": 18,
+                                 "addressdetails": 1, "accept-language": "en"})
+    with _GEOCODE_LOCK:
+        wait = 1.1 - (time.monotonic() - _GEOCODE_LAST[0])
+        if wait > 0:
+            time.sleep(wait)
+        try:
+            req = urllib.request.Request(f"{GEOCODE_URL}?{qs}", headers={"User-Agent": GEOCODE_UA})
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        finally:
+            _GEOCODE_LAST[0] = time.monotonic()
+    addr = data.get("address") or {}
+    barangay = _pick(addr, "quarter", "village", "suburb", "neighbourhood", "hamlet", "city_district")
+    city = _pick(addr, "city", "town", "municipality", "county")
+    province = _pick(addr, "province", "state", "region")
+    if barangay and barangay == city:
+        barangay = None
+    return barangay, city, province
+
+
+def _geocode_customer(conn, cid):
+    """Look up and save the area of one customer's current pin."""
+    c = conn.execute("SELECT latitude, longitude FROM customers WHERE id=?", (cid,)).fetchone()
+    if not c or c["latitude"] is None:
+        return
+    barangay, city, province = _reverse_geocode(c["latitude"], c["longitude"])
+    conn.execute("""UPDATE customers SET area_barangay=?, area_city=?, area_province=?, area_lat=?, area_lng=?
+                    WHERE id=? AND latitude=? AND longitude=?""",
+                 (barangay, city, province, c["latitude"], c["longitude"], cid, c["latitude"], c["longitude"]))
+    conn.commit()
+
+
+def _geocode_customer_async(cid):
+    """After a pin is saved: find its area in the background (best effort;
+    the Clients per Area report retries anything still missing)."""
+    def run():
+        conn = get_db()
+        try:
+            _geocode_customer(conn, cid)
+        except Exception:
+            app.logger.warning("Area lookup failed for customer %s", cid, exc_info=True)
+        finally:
+            conn.close()
+    threading.Thread(target=run, daemon=True).start()
+
+
+@app.post("/api/client-map/areas/lookup")
+@roles_or_module_required("ADMIN", module="client_map")
+def lookup_client_areas():
+    """Find the area of pinned clients that don't have one yet, for about 10
+    seconds per call. The screen keeps calling until nothing is pending."""
+    conn = get_db()
+    started, done, error = time.monotonic(), 0, None
+    while time.monotonic() - started < 10:
+        row = conn.execute(f"SELECT c.id FROM customers c WHERE {AREA_PENDING_SQL} ORDER BY c.id LIMIT 1").fetchone()
+        if not row:
+            break
+        try:
+            _geocode_customer(conn, row["id"])
+            done += 1
+        except Exception as e:
+            app.logger.warning("Area lookup failed for customer %s", row["id"], exc_info=True)
+            error = f"Couldn't reach the map service to find the areas ({type(e).__name__}). Try again later."
+            break
+    pending = conn.execute(f"SELECT COUNT(*) n FROM customers c WHERE {AREA_PENDING_SQL}").fetchone()["n"]
+    conn.close()
+    return jsonify(done=done, pending=pending, error=error)
+
+
+AREA_LEVELS = {"province": "Province", "city": "City / Municipality", "barangay": "Barangay"}
+UNKNOWN_AREA = "(Area not found yet)"
+
+
+def _build_clients_per_area(conn, level, category=None):
+    where, params = ["c.latitude IS NOT NULL"], []
+    if category:
+        where.append("c.category = ?"); params.append(category)
+    rows = conn.execute(f"""SELECT c.status, c.area_barangay, c.area_city, c.area_province,
+                                   CASE WHEN {AREA_PENDING_SQL} THEN 1 ELSE 0 END pending
+                            FROM customers c WHERE {' AND '.join(where)}""", params).fetchall()
+    groups = {}
+    for r in rows:
+        if r["pending"]:
+            key = (UNKNOWN_AREA, "", "")
+        elif level == "province":
+            key = (r["area_province"] or "(No province)", "", "")
+        elif level == "city":
+            key = (r["area_city"] or "(No city / municipality)", r["area_province"] or "", "")
+        else:
+            key = (r["area_barangay"] or "(No barangay)", r["area_city"] or "", r["area_province"] or "")
+        g_ = groups.setdefault(key, {"active": 0, "inactive": 0})
+        g_["active" if r["status"] == "ACTIVE" else "inactive"] += 1
+    out = [{"area": k[0], "city": k[1] if level == "barangay" else "",
+            "province": k[2] if level == "barangay" else k[1],
+            "active": v["active"], "inactive": v["inactive"], "total": v["active"] + v["inactive"]}
+           for k, v in groups.items()]
+    out.sort(key=lambda x: (x["area"] == UNKNOWN_AREA, -x["total"], x["province"], x["city"], x["area"]))
+    tot = lambda k: sum(x[k] for x in out)
+    where_np, params_np = ["c.latitude IS NULL"], []
+    if category:
+        where_np.append("c.category = ?"); params_np.append(category)
+    np_ = conn.execute(f"""SELECT SUM(c.status='ACTIVE') a, SUM(c.status!='ACTIVE') i FROM customers c
+                           WHERE {' AND '.join(where_np)}""", params_np).fetchone()
+    return {"level": level, "category": category, "rows": out,
+            "totals": {"active": tot("active"), "inactive": tot("inactive"), "total": tot("total")},
+            "pending": sum(1 for r in rows if r["pending"]),
+            "not_pinned": {"active": np_["a"] or 0, "inactive": np_["i"] or 0}}
+
+
+@app.get("/api/reports/clients-per-area")
+@roles_or_module_required("ADMIN", module="client_map")
+def clients_per_area():
+    level = request.args.get("level", "city")
+    level = level if level in AREA_LEVELS else "city"
+    category = (request.args.get("category") or "").strip() or None
+    conn = get_db()
+    data = _build_clients_per_area(conn, level, category)
+    conn.close()
+    fmt = request.args.get("format")
+    if fmt not in ("xlsx", "pdf"):
+        return jsonify(data)
+    headers = [AREA_LEVELS[level]] + (["City / Municipality"] if level == "barangay" else []) \
+        + ([] if level == "province" else ["Province"]) + ["Active", "Inactive", "Total"]
+    body = [[r["area"]] + ([r["city"]] if level == "barangay" else []) + ([] if level == "province" else [r["province"]])
+            + [r["active"], r["inactive"], r["total"]] for r in data["rows"]]
+    t = data["totals"]
+    body.append(["TOTAL"] + [""] * (len(headers) - 4) + [t["active"], t["inactive"], t["total"]])
+    stamp = datetime.now().strftime("%Y%m%d-%H%M")
+    subtitle = f"Pinned clients per {AREA_LEVELS[level].lower()}" + (f" · {category} customers" if category else "")
+    npn = data["not_pinned"]
+    subtitle += (f" · Not pinned yet: {npn['active']} active, {npn['inactive']} inactive")
+    if fmt == "pdf":
+        return pdf_table_response("Clients per Area", headers, body, f"clients-per-area-{stamp}.pdf", subtitle=subtitle)
+    return xlsx_response(headers, body, f"clients-per-area-{stamp}.xlsx", "Clients per Area")
 
 
 def money_fmt(n):

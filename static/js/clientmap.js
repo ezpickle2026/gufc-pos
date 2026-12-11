@@ -210,6 +210,7 @@ async function renderClientMap(c) {
           <input id="cmSearch" placeholder="Find a client on the map..." style="width:100%">
           <div id="cmResults" class="card hidden" style="position:absolute;left:0;right:0;top:100%;z-index:600;padding:4px;max-height:280px;overflow:auto"></div>
         </div>
+        <button class="btn small" id="cmAreas">📊 Clients per Area</button>
         <button class="btn small" id="cmUnpinned">Not pinned (0)</button>
         <button class="btn small" id="cmFit">Show all</button>
         <button class="btn small" id="cmRefresh">Refresh</button></div>
@@ -369,6 +370,7 @@ async function renderClientMap(c) {
       draw();
     });
   };
+  document.getElementById("cmAreas").onclick = () => showClientsPerArea(data.categories);
   document.getElementById("cmFit").onclick = fitAll;
   document.getElementById("cmRefresh").onclick = () => load(false);
   await load(true);
@@ -388,4 +390,87 @@ async function showPinHistory(r) {
         : `<tr><td colspan="6" style="color:var(--muted)">No pins yet.</td></tr>`}
     </tbody></table></div>
     <div class="modal-actions"><button class="btn" onclick="closeModal()">Close</button></div>`);
+}
+
+// ------------------------------------------------------------ Clients per Area report
+// Number of pinned clients per province / city-municipality / barangay:
+// active, inactive and total. The area comes from the pin's coordinates.
+function showClientsPerArea(categories = []) {
+  let level = "city", category = "", busy = false;
+  openModal("📊 Clients per Area", `
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px">
+      <select id="cpaLevel" style="width:auto">
+        <option value="province">Per Province</option>
+        <option value="city" selected>Per City / Municipality</option>
+        <option value="barangay">Per Barangay</option></select>
+      <select id="cpaCat" style="width:auto"><option value="">All categories</option>
+        ${categories.map(c => `<option value="${esc(c)}">${esc(c)}</option>`).join("")}</select>
+      <input id="cpaSearch" placeholder="Search area..." style="flex:1;min-width:140px">
+      <a class="btn small" id="cpaXlsx" href="#">Excel</a>
+      <a class="btn small" id="cpaPdf" href="#">PDF</a></div>
+    <div id="cpaPending"></div>
+    <div id="cpaSummary" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px"></div>
+    <div class="table-wrap" style="max-height:50vh;overflow:auto"><table><thead id="cpaHead"></thead><tbody id="cpaBody">
+      <tr><td style="color:var(--muted)">Loading...</td></tr></tbody></table></div>
+    <div style="font-size:12px;color:var(--muted);margin-top:8px">Only pinned clients are counted. The area is taken from the pin's location (OpenStreetMap).</div>
+    <div class="modal-actions"><button class="btn" onclick="closeModal()">Close</button></div>`, body => {
+    body.closest(".modal").style.width = "760px";
+    const $ = sel => body.querySelector(sel);
+    let data = null;
+    const qs = () => `level=${level}&category=${encodeURIComponent(category)}`;
+    const tile = (label, val, color) => `<div class="card" style="padding:8px 12px;min-width:96px">
+        <div style="font-size:11.5px;color:var(--muted)">${label}</div>
+        <div style="font-size:20px;font-weight:700;color:${color || "inherit"}">${val}</div></div>`;
+    const draw = () => {
+      if (!data) return;
+      const q = $("#cpaSearch").value.trim().toLowerCase();
+      const rows = data.rows.filter(r => !q || [r.area, r.city, r.province].some(v => (v || "").toLowerCase().includes(q)));
+      const t = data.totals, np = data.not_pinned;
+      $("#cpaSummary").innerHTML = tile("Active", t.active, "var(--green-dark)") + tile("Inactive", t.inactive, "var(--muted)")
+        + tile("Total pinned", t.total) + tile("Areas", data.rows.filter(r => !r.area.startsWith("(Area")).length)
+        + `<div style="font-size:12px;color:var(--muted);align-self:center">Not pinned yet: ${np.active} active, ${np.inactive} inactive</div>`;
+      const areaLabel = { province: "Province", city: "City / Municipality", barangay: "Barangay" }[data.level];
+      const extra = data.level === "barangay" ? ["City / Municipality", "Province"] : data.level === "city" ? ["Province"] : [];
+      $("#cpaHead").innerHTML = `<tr><th>${areaLabel}</th>${extra.map(h => `<th>${h}</th>`).join("")}
+        <th style="text-align:right">Active</th><th style="text-align:right">Inactive</th><th style="text-align:right">Total</th></tr>`;
+      const sum = k => rows.reduce((a, r) => a + r[k], 0);
+      $("#cpaBody").innerHTML = rows.length ? rows.map(r => `<tr>
+          <td><b>${esc(r.area)}</b></td>${data.level === "barangay" ? `<td>${esc(r.city)}</td>` : ""}${extra.length ? `<td>${esc(r.province)}</td>` : ""}
+          <td style="text-align:right">${r.active}</td><td style="text-align:right">${r.inactive}</td>
+          <td style="text-align:right"><b>${r.total}</b></td></tr>`).join("")
+          + `<tr style="font-weight:700;background:var(--bg, #f4f6f8)"><td colspan="${1 + extra.length}">TOTAL${q ? " (shown)" : ""}</td>
+          <td style="text-align:right">${sum("active")}</td><td style="text-align:right">${sum("inactive")}</td>
+          <td style="text-align:right">${sum("total")}</td></tr>`
+        : `<tr><td colspan="${4 + extra.length}" style="color:var(--muted)">${data.rows.length ? "No match" : "No pinned clients yet."}</td></tr>`;
+      $("#cpaPending").innerHTML = data.pending ? `<div class="card" style="padding:8px 10px;font-size:12.5px;background:#fdf1dc;border-color:#f3d9a6;margin-bottom:10px;display:flex;gap:8px;align-items:center">
+          <span style="flex:1" id="cpaPendText">${data.pending} pinned client(s) don't have an area yet.</span>
+          <button class="btn small green" id="cpaFind" ${busy ? "disabled" : ""}>Find areas</button></div>` : "";
+      const fb = $("#cpaFind");
+      if (fb) fb.onclick = findAreas;
+    };
+    const load = async () => {
+      $("#cpaXlsx").href = `/api/reports/clients-per-area?format=xlsx&${qs()}`;
+      $("#cpaPdf").href = `/api/reports/clients-per-area?format=pdf&${qs()}`;
+      try { data = await api(`/reports/clients-per-area?${qs()}`); } catch (e) { return; }
+      if (document.body.contains(body)) draw();
+    };
+    // Looks up the missing areas a few at a time (the map service allows ~1 per second).
+    const findAreas = async () => {
+      busy = true; draw();
+      while (document.body.contains(body)) {
+        let r;
+        try { r = await api("/client-map/areas/lookup", { method: "POST", body: {} }); } catch (e) { break; }
+        if (r.error) { toast(r.error, "error"); break; }
+        const t = $("#cpaPendText");
+        if (t) t.textContent = `Finding areas… ${r.pending} left (about ${Math.ceil(r.pending * 1.1 / 60)} min).`;
+        if (!r.pending || !r.done) break;
+      }
+      busy = false;
+      if (document.body.contains(body)) load();
+    };
+    $("#cpaLevel").onchange = e => { level = e.target.value; load(); };
+    $("#cpaCat").onchange = e => { category = e.target.value; load(); };
+    $("#cpaSearch").oninput = draw;
+    load();
+  });
 }

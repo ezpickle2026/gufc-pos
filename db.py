@@ -1188,6 +1188,16 @@ def migrate_schema():
         conn.execute("INSERT INTO schema_migrations (migration_key) VALUES (?)", (MIGRATION_KEY,))
         conn.commit()
 
+    # 39. Clients per Area report: the area (barangay / city / province) of
+    #     the client's pin, looked up from the pin's coordinates. area_lat /
+    #     area_lng are the coordinates the area was found for, so a moved pin
+    #     is looked up again.
+    for col, typ in (("area_barangay", "TEXT"), ("area_city", "TEXT"), ("area_province", "TEXT"),
+                     ("area_lat", "REAL"), ("area_lng", "REAL")):
+        if not _column_exists(conn, "customers", col):
+            conn.execute(f"ALTER TABLE customers ADD COLUMN {col} {typ}")
+    conn.commit()
+
     conn.close()
 
 
