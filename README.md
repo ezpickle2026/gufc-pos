@@ -32,6 +32,20 @@ model maps cleanly onto Postgres+Prisma if/when you want to migrate.
 
 ## What's new in this update
 
+- **Client Map: the delivery team pins each client's location; Admin sees every client on a map.**
+  - **Pin Client Location** (new page, phone): the delivery team searches the client and presses **📍 Pin here**
+    while standing at the client's place. The phone's GPS (best fix over ~20 seconds, with accuracy shown) is saved
+    as the client's location, with an optional landmark note. Drivers can also press **📍 Pin Location** right on
+    a delivery card in **My Deliveries**, and a pinned client shows **🧭 Directions to pinned location**.
+    Re-pinning replaces the pin; every pin is kept in the pin history. Given by default to **Delivery Driver**
+    and **Dispatcher** (module *Pin Client Location* in Manage Roles).
+  - **Client Map** (Admin / Operation Head, or any role given *Client Map* in Manage Roles): every pinned client
+    on an OpenStreetMap map, coloured by category — **Solus = yellow, MRTO = orange, Commercial = blue,
+    DOMCOM = green** (other categories grey). Tick categories on/off in the legend (with counts), search a client
+    to zoom to it, open a pin for details, **Directions** (Google Maps), **Move pin**, **History** and **Remove**.
+    **Not pinned (N)** lists clients with no pin yet; **Set on map** lets Admin place one by tapping the map.
+    Every pin / removal is in the Audit Log. Location needs the app's https:// address and Location allowed on
+    the phone. The map library (Leaflet) is bundled in `static/vendor/leaflet`.
 - **Booked Orders: search, status filter and pages (like Sales).** Search by order #, customer, phone, address,
   location, product or notes; filter by status (Pending, Pending - unassigned, Fulfilled, Cancelled) and date; choose
   **Oldest first** to see orders from the very first one, with First / Prev / Next / Last buttons at the bottom.

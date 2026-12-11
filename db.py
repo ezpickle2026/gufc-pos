@@ -404,6 +404,21 @@ CREATE TABLE IF NOT EXISTS delivery_assignments (
     UNIQUE(source, source_id)
 );
 
+-- Client map: every time someone pins a customer's location (usually the
+-- delivery team on their phone at the customer's door). The latest pin is
+-- also kept on customers.latitude / longitude for the map.
+CREATE TABLE IF NOT EXISTS customer_location_pins (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    customer_id INTEGER NOT NULL REFERENCES customers(id),
+    latitude REAL NOT NULL,
+    longitude REAL NOT NULL,
+    accuracy_m REAL,
+    source TEXT NOT NULL DEFAULT 'GPS' CHECK(source IN ('GPS','MAP')),
+    pinned_by INTEGER REFERENCES users(id),
+    pinned_at TEXT DEFAULT (datetime('now')),
+    notes TEXT
+);
+
 CREATE TABLE IF NOT EXISTS schema_migrations (
     migration_key TEXT PRIMARY KEY,
     applied_at TEXT DEFAULT (datetime('now'))
@@ -578,6 +593,7 @@ MODULE_KEYS = [
     "booked_orders", "incident_reports", "commercial_deliveries",
     "eod_report", "receivables_summary", "customer_growth",
     "stock_import", "sales_targets", "driver_deliveries", "delivery_assign",
+    "client_pin", "client_map",
 ]
 
 # Roles with Admin-level access. OPERATION_HEAD can do everything Admin can
@@ -605,7 +621,7 @@ DEFAULT_ROLE_PERMISSIONS = {
     ],
     "DISPATCHER": [
         "dashboard", "inventory", "transfers", "staff_schedule", "incident_reports",
-        "commercial_deliveries", "stock_import", "delivery_assign",
+        "commercial_deliveries", "stock_import", "delivery_assign", "client_pin",
     ],
     "ORDER_TAKER": [
         "dashboard", "booked_orders", "customers", "incident_reports",
@@ -615,7 +631,7 @@ DEFAULT_ROLE_PERMISSIONS = {
         "dashboard", "sales", "inventory", "stock_import", "staff_schedule", "incident_reports",
         "delivery_assign", "booked_orders", "transfers",
     ],
-    "DELIVERY_DRIVER": ["driver_deliveries"],
+    "DELIVERY_DRIVER": ["driver_deliveries", "client_pin"],
 }
 
 
@@ -1150,6 +1166,27 @@ def migrate_schema():
         if not _column_exists(conn, "delivery_records", col):
             conn.execute(f"ALTER TABLE delivery_records ADD COLUMN {col} {typ}")
     conn.commit()
+
+    # 37. Client map: the customer's pinned location (latest pin; every pin
+    #     is kept in customer_location_pins).
+    for col, typ in (("latitude", "REAL"), ("longitude", "REAL"), ("location_accuracy", "REAL"),
+                     ("location_pinned_at", "TEXT"), ("location_pinned_by", "INTEGER REFERENCES users(id)")):
+        if not _column_exists(conn, "customers", col):
+            conn.execute(f"ALTER TABLE customers ADD COLUMN {col} {typ}")
+    conn.commit()
+
+    # 38. The delivery team pins client locations (Pin Client Location
+    #     module): Delivery Driver and Dispatcher by default. The Client Map
+    #     is Admin / Operation Head (always) and any role given it in Manage
+    #     Roles. Runs once.
+    MIGRATION_KEY = "client_pin_module"
+    if not conn.execute("SELECT 1 FROM schema_migrations WHERE migration_key=?", (MIGRATION_KEY,)).fetchone():
+        for role_name in ("DELIVERY_DRIVER", "DISPATCHER"):
+            if conn.execute("SELECT 1 FROM roles WHERE name=?", (role_name,)).fetchone():
+                conn.execute("INSERT OR IGNORE INTO role_permissions (role_name, module_key) VALUES (?, 'client_pin')",
+                             (role_name,))
+        conn.execute("INSERT INTO schema_migrations (migration_key) VALUES (?)", (MIGRATION_KEY,))
+        conn.commit()
 
     conn.close()
 

@@ -62,6 +62,7 @@ const NAV = [
   { id: "pos", label: "POS", icon: "\u{1F6D2}", module: "pos" },
   { id: "for_delivery", label: "For Delivery", icon: "\u23F3", module: "pos" },
   { id: "driver_deliveries", label: "My Deliveries", icon: "\u{1F4DD}", module: "driver_deliveries" },
+  { id: "client_pin", label: "Pin Client Location", icon: "\u{1F4CD}", module: "client_pin" },
   { id: "sales", label: "Sales", icon: "\u{1F9FE}", module: "sales" },
   { id: "eod_report", label: "End of Day Report", icon: "\u{1F4B5}", module: "eod_report" },
   { id: "booked_orders", label: "Booked Orders", icon: "\u{1F4CB}", module: "booked_orders" },
@@ -70,6 +71,7 @@ const NAV = [
   { id: "customers", label: "Customers", icon: "\u{1F465}", module: "customers" },
   { id: "receivables", label: "Receivables", icon: "\u{1F4B0}", module: "receivables" },
   { id: "cylinder_deposits", label: "Cylinder Deposits", icon: "\u{1F6E2}\uFE0F", module: "cylinder_deposits" },
+  { id: "client_map", label: "Client Map", icon: "\u{1F5FA}\uFE0F", module: "client_map" },
 
   { section: "Sales Department" },
   { id: "customer_growth", label: "Customer Growth", icon: "\u{1F331}", module: "customer_growth" },
@@ -186,6 +188,7 @@ function render() {
     commercial_deliveries: renderCommercialDeliveries, eod_report: renderEndOfDay,
     customer_growth: renderCustomerGrowth, sales_targets: renderSalesTargets, stock_import: renderStockImport,
     driver_deliveries: renderDriverDeliveries, delivery_assign: renderDeliveryAssign,
+    client_pin: renderClientPin, client_map: renderClientMap,
   };
   (views[state.view] || renderDashboard)(c);
 }
@@ -1381,13 +1384,17 @@ async function renderDriverDeliveries(c) {
             <div><b style="font-size:15px">${esc(o.customer_name)}</b> <span style="color:var(--muted);font-size:12px">${esc(o.account_no || "")}</span><br>
               <span style="font-size:13px">${esc(o.ref)} · ${esc(o.ts)}</span>
               ${o.address ? `<br><span style="font-size:12.5px;color:var(--muted)">📍 ${esc(o.address)}</span>` : ""}
+              ${o.latitude != null ? `<br><a style="font-size:12.5px" href="https://www.google.com/maps/dir/?api=1&destination=${o.latitude},${o.longitude}" target="_blank" rel="noopener">🧭 Directions to pinned location</a>` : ""}
               ${o.notes ? `<br><span style="font-size:12.5px;color:var(--muted)">${esc(o.notes)}</span>` : ""}</div>
             <div style="text-align:right"><span class="badge blue" style="font-size:13px">${o.qty} x 50kg</span>
               ${isAdminLike() ? `<br><span style="font-size:12px;color:var(--muted)">${o.driver_name ? "🚚 " + esc(o.driver_name) : "Unassigned"}</span>` : ""}</div>
           </div>
-          <button class="btn green" style="width:100%;margin-top:10px" data-rec="${i}">Record Delivery &amp; Pull-out</button>
+          <div style="display:flex;gap:8px;margin-top:10px">
+            <button class="btn" style="flex:0 0 auto" data-pin="${i}">📍 ${o.latitude != null ? "Re-pin" : "Pin Location"}</button>
+            <button class="btn green" style="flex:1" data-rec="${i}">Record Delivery &amp; Pull-out</button></div>
         </div>`).join("") : `<div class="card" style="color:var(--muted)">No deliveries assigned to you yet. The Dispatcher or Supervisor assigns them.</div>`;
       el.querySelectorAll("[data-rec]").forEach(b => b.onclick = () => openDeliveryRecordForm(data.to_deliver[b.dataset.rec], load));
+      el.querySelectorAll("[data-pin]").forEach(b => b.onclick = () => openPinLocationModal(data.to_deliver[b.dataset.pin], load));
     } else {
       el.innerHTML = data.done.length ? data.done.map(r => `<div class="card" style="margin-bottom:10px;cursor:pointer" onclick="viewDeliveryRecord(${r.id})">
           <div style="display:flex;justify-content:space-between;gap:8px">
@@ -5112,6 +5119,8 @@ async function renderRoles(c) {
       stock_import: "Import Stock from Supplier", sales_targets: "Sales Targets",
       driver_deliveries: "My Deliveries (driver: 50kg delivery & pull-out record + signature)",
       delivery_assign: "Assign Deliveries (50kg commercial deliveries to drivers)",
+      client_pin: "Pin Client Location (delivery team pins the client's location by GPS)",
+      client_map: "Client Map (all pinned clients on a map, colour per category)",
     };
     openModal(`${locked ? "View" : "Edit"} Modules — ${name}`, `
       ${locked ? `<p style="color:var(--muted);font-size:13px">${name === "OPERATION_HEAD" ? "Operation Head always has full access to every module (everything except the System Reset)" : "Admin always has full access to every module"} — this can't be changed.</p>` : ""}
