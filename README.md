@@ -32,6 +32,21 @@ model maps cleanly onto Postgres+Prisma if/when you want to migrate.
 
 ## What's new in this update
 
+- **Delivery Schedule (calendar) and Truck Loading.**
+  - **Booked Orders** now have a **Delivery Date** (and optional time), required when booking. Orders from the
+    online form / portal show **No date** until someone presses **📅 Set Date**; **📅 Move Date** changes it (the old
+    and new dates, and the reason, go to the Audit Log). The Delivery column shows the truck and driver.
+  - **Delivery Schedule** (new page, module *Delivery Schedule*): a month calendar of the deliveries. Each day shows
+    *orders · items*, the customers (coloured by truck, red = not loaded yet), and how many are not on a truck yet.
+    Click a day to see its loads. Filters: location, truck, show delivered. Pending orders with no delivery date
+    are listed below the calendar, and pending orders past their date are flagged **Overdue**.
+  - **Dispatch → Truck Loading (Booked Orders)**: pick the day, tick orders and **Load selected on a truck**
+    (truck + Delivery Driver login, or a typed driver name; blank = the truck's own driver). A card per truck shows
+    how many items and orders it carries, per product, and — with the new **Load Capacity** in Vehicles — how full
+    it is (warns when over capacity). **🖨** prints the truck's loading / delivery sheet with signature lines.
+    Loading is for Admin / Operation Head, Manager, Dispatcher, Supervisor (or anyone with the Dispatch module);
+    setting dates for Admin, Manager, Order Taker, Supervisor and Dispatcher. A Dispatcher / Attendant sees only
+    their own location's orders.
 - **Remittance & Deposits: check and balance of sales, collections and receivables.** New page under
   *Customers & Money* (Accounting, Manager, Admin / Operation Head; module *Remittance & Deposits* in Manage Roles).
   - **Remittances:** Accounting receives what each staff member turns over for a collection date. The system shows

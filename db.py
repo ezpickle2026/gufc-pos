@@ -684,7 +684,7 @@ MODULE_KEYS = [
     "booked_orders", "incident_reports", "commercial_deliveries",
     "eod_report", "receivables_summary", "customer_growth",
     "stock_import", "sales_targets", "driver_deliveries", "delivery_assign",
-    "client_pin", "client_map", "remittances",
+    "client_pin", "client_map", "remittances", "delivery_schedule",
 ]
 
 # Roles with Admin-level access. OPERATION_HEAD can do everything Admin can
@@ -699,7 +699,7 @@ DEFAULT_ROLE_PERMISSIONS = {
         "inventory_ledger", "cylinder_deposits", "hauling", "vehicles",
         "employees", "staff_schedule", "kpi", "reports", "audit",
         "booked_orders", "incident_reports", "commercial_deliveries", "eod_report",
-        "customer_growth", "sales_targets", "remittances",
+        "customer_growth", "sales_targets", "remittances", "delivery_schedule",
     ],
     "ACCOUNTING": [
         "dashboard", "sales", "customers", "receivables", "reports", "eod_report",
@@ -708,19 +708,20 @@ DEFAULT_ROLE_PERMISSIONS = {
     "ATTENDANT": [
         "dashboard", "pos", "sales", "customers", "receivables", "inventory",
         "cylinder_deposits", "staff_schedule", "booked_orders", "incident_reports",
-        "eod_report",
+        "eod_report", "delivery_schedule",
     ],
     "DISPATCHER": [
         "dashboard", "inventory", "transfers", "staff_schedule", "incident_reports",
         "commercial_deliveries", "stock_import", "delivery_assign", "client_pin",
+        "delivery_schedule",
     ],
     "ORDER_TAKER": [
         "dashboard", "booked_orders", "customers", "incident_reports",
-        "transfers", "stock_import",
+        "transfers", "stock_import", "delivery_schedule",
     ],
     "SUPERVISOR": [
         "dashboard", "sales", "inventory", "stock_import", "staff_schedule", "incident_reports",
-        "delivery_assign", "booked_orders", "transfers",
+        "delivery_assign", "booked_orders", "transfers", "delivery_schedule",
     ],
     "DELIVERY_DRIVER": ["driver_deliveries", "client_pin"],
 }
@@ -1304,6 +1305,33 @@ def migrate_schema():
     conn.execute("CREATE INDEX IF NOT EXISTS idx_remit_lookup ON remittances(collection_date, remitted_by)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_payments_ts ON payments(ts)")
     conn.commit()
+
+    # 41. Delivery Schedule: a booked order gets a delivery date (and an
+    #     optional time), and in Dispatch it is loaded on a truck with a
+    #     driver. vehicles.capacity = how many cylinders the truck can carry
+    #     (optional; shows how full each truck is for the day).
+    for col, typ in (("delivery_date", "TEXT"), ("delivery_time", "TEXT"),
+                     ("vehicle_id", "INTEGER REFERENCES vehicles(id)"),
+                     ("driver_id", "INTEGER REFERENCES users(id)"), ("driver_name", "TEXT"),
+                     ("dispatched_by", "INTEGER REFERENCES users(id)"), ("dispatched_at", "TEXT")):
+        if not _column_exists(conn, "booked_orders", col):
+            conn.execute(f"ALTER TABLE booked_orders ADD COLUMN {col} {typ}")
+    if not _column_exists(conn, "vehicles", "capacity"):
+        conn.execute("ALTER TABLE vehicles ADD COLUMN capacity INTEGER")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_booked_delivery_date ON booked_orders(delivery_date)")
+    conn.commit()
+
+    # 42. Delivery Schedule module (calendar of booked-order deliveries):
+    #     given by default to the roles that book, route, dispatch or fulfil
+    #     orders. Admin / Operation Head always have it. Runs once.
+    MIGRATION_KEY = "delivery_schedule_module"
+    if not conn.execute("SELECT 1 FROM schema_migrations WHERE migration_key=?", (MIGRATION_KEY,)).fetchone():
+        for role_name in ("MANAGER", "ORDER_TAKER", "DISPATCHER", "SUPERVISOR", "ATTENDANT"):
+            if conn.execute("SELECT 1 FROM roles WHERE name=?", (role_name,)).fetchone():
+                conn.execute("INSERT OR IGNORE INTO role_permissions (role_name, module_key) VALUES (?, 'delivery_schedule')",
+                             (role_name,))
+        conn.execute("INSERT INTO schema_migrations (migration_key) VALUES (?)", (MIGRATION_KEY,))
+        conn.commit()
 
     conn.close()
 
