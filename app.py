@@ -1168,8 +1168,11 @@ def list_booked_orders():
         if v:
             base += f" AND date(bo.order_date) {op} date(?)"; params.append(v)
     order = "ASC" if (request.args.get("order") or "").lower() == "oldest" else "DESC"
-    sql = ("SELECT bo.*, c.name customer_name, l.name showroom_name, creator.name created_by_name "
-           + base + f" ORDER BY bo.order_date {order}, bo.id {order}")
+    sql = ("SELECT bo.*, c.name customer_name, l.name showroom_name, creator.name created_by_name, "
+           "v.plate_number vehicle_plate, COALESCE(drv.name, bo.driver_name) driver_display "
+           + base.replace("WHERE 1=1", "LEFT JOIN vehicles v ON v.id=bo.vehicle_id "
+                          "LEFT JOIN users drv ON drv.id=bo.driver_id WHERE 1=1")
+           + f" ORDER BY bo.order_date {order}, bo.id {order}")
     paged = request.args.get("page") is not None
     if paged:
         page_size = max(1, min(request.args.get("page_size", type=int) or 50, 500))
@@ -1201,20 +1204,28 @@ def create_booked_order():
     items = d.get("items") or []
     if not items:
         return jsonify(error="At least one item is required"), 400
+    try:
+        delivery_date = _parse_delivery_date(d.get("delivery_date"))
+        delivery_time = _parse_delivery_time(d.get("delivery_time"))
+    except ValueError as e:
+        return jsonify(error=str(e)), 400
+    if not delivery_date:
+        return jsonify(error="Set the delivery date"), 400
     conn = get_db()
     order_no = next_number(conn, "ORD", "booked_orders", "order_no")
     cur = conn.execute(
         """INSERT INTO booked_orders (order_no, customer_id, customer_name_freeform, customer_phone,
-               delivery_address, showroom_location_id, source, notes, created_by) VALUES (?,?,?,?,?,?,?,?,?)""",
+               delivery_address, showroom_location_id, source, notes, created_by, delivery_date, delivery_time)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
         (order_no, d.get("customer_id") or None, d.get("customer_name_freeform", ""),
          d.get("customer_phone", ""), d.get("delivery_address", ""), d.get("showroom_location_id") or None, "STAFF",
-         d.get("notes", ""), session["user"]["id"]),
+         d.get("notes", ""), session["user"]["id"], delivery_date, delivery_time),
     )
     order_id = cur.lastrowid
     for it in items:
         conn.execute("INSERT INTO booked_order_items (order_id, product_id, qty) VALUES (?,?,?)",
                      (order_id, it["product_id"], int(it["qty"])))
-    audit(conn, "CREATE", "BOOKED_ORDERS", order_id, order_no)
+    audit(conn, "CREATE", "BOOKED_ORDERS", order_id, f"{order_no}, delivery {delivery_date}{' ' + delivery_time if delivery_time else ''}")
     conn.commit()
     conn.close()
     return jsonify(id=order_id, order_no=order_no), 201
@@ -1268,6 +1279,265 @@ def update_booked_order(oid):
     conn.commit()
     conn.close()
     return jsonify(ok=True)
+
+
+# ---------------------------------------------------------------- delivery schedule
+# Each booked order has a delivery date (and an optional time). The Delivery
+# Schedule page shows them on a calendar; in Dispatch (Truck Loading) the
+# Dispatcher / Supervisor loads each day's orders on a truck with a driver,
+# so everyone sees how many cylinders each truck carries that day.
+
+# Book / route orders, and may set or move the delivery date.
+DELIVERY_SCHEDULE_ROLES = BOOKED_ORDER_ROUTER_ROLES + ("DISPATCHER",)
+# Load orders on a truck / assign the driver (or anyone with the Dispatch module).
+TRUCK_LOADING_ROLES = ("ADMIN", "OPERATION_HEAD", "MANAGER", "DISPATCHER", "SUPERVISOR")
+
+
+def _parse_delivery_date(v):
+    v = (v or "").strip()
+    if not v:
+        return None
+    try:
+        return datetime.strptime(v[:10], "%Y-%m-%d").date().isoformat()
+    except ValueError:
+        raise ValueError("Delivery date must be a valid date (YYYY-MM-DD)")
+
+
+def _parse_delivery_time(v):
+    v = (v or "").strip()
+    if not v:
+        return None
+    try:
+        return datetime.strptime(v[:5], "%H:%M").strftime("%H:%M")
+    except ValueError:
+        raise ValueError("Delivery time must be like 09:30")
+
+
+def _can_load_trucks(conn, u):
+    return u["role"] in TRUCK_LOADING_ROLES or has_module_access(conn, u["role"], "transfers")
+
+
+def _can_schedule_orders(conn, u):
+    return u["role"] in DELIVERY_SCHEDULE_ROLES or is_admin_like(u["role"])
+
+
+def _schedule_scope_location(u):
+    """Roles that route orders (and Admin) see every location; anyone else
+    (Dispatcher, Attendant, ...) sees their own location's orders."""
+    if is_admin_like(u["role"]) or u["role"] in BOOKED_ORDER_ROUTER_ROLES:
+        return None
+    return u.get("location_id")
+
+
+def _schedule_orders(conn, where, params):
+    rows = conn.execute(
+        """SELECT bo.*, c.name customer_name, c.account_no, c.address customer_address,
+                  l.name showroom_name, v.plate_number vehicle_plate, v.vehicle_type, v.capacity vehicle_capacity,
+                  drv.name driver_user_name, COALESCE(drv.name, bo.driver_name) driver_display,
+                  disp.name dispatched_by_name
+           FROM booked_orders bo
+           LEFT JOIN customers c ON c.id=bo.customer_id
+           LEFT JOIN locations l ON l.id=bo.showroom_location_id
+           LEFT JOIN vehicles v ON v.id=bo.vehicle_id
+           LEFT JOIN users drv ON drv.id=bo.driver_id
+           LEFT JOIN users disp ON disp.id=bo.dispatched_by
+           WHERE """ + where + """
+           ORDER BY bo.delivery_date, COALESCE(bo.delivery_time, '99:99'), bo.id""", params).fetchall()
+    ids = [r["id"] for r in rows]
+    items = {}
+    if ids:
+        for i in conn.execute(
+                f"""SELECT boi.order_id, boi.product_id, boi.qty, p.name product_name FROM booked_order_items boi
+                    JOIN products p ON p.id=boi.product_id WHERE boi.order_id IN ({','.join('?' * len(ids))})
+                    ORDER BY boi.id""", ids):
+            items.setdefault(i["order_id"], []).append(dict(i))
+    out = []
+    for r in rows:
+        o = dict(r)
+        o["items"] = items.get(r["id"], [])
+        o["total_qty"] = sum(i["qty"] for i in o["items"])
+        o["dispatched_at"] = _local_ts(o["dispatched_at"]) if o.get("dispatched_at") else None
+        out.append(o)
+    return out
+
+
+@app.get("/api/delivery-schedule")
+@roles_or_module_required(*DELIVERY_SCHEDULE_ROLES, module="delivery_schedule")
+def delivery_schedule():
+    """Booked orders with a delivery date in ?from= .. ?to= (default: this
+    month), optionally for one ?location_id= or ?vehicle_id= (0 = not loaded
+    on a truck yet). Cancelled orders only with ?include_cancelled=1. Also the
+    pending orders with no delivery date yet, and the trucks / drivers to
+    choose from."""
+    u = session["user"]
+    conn = get_db()
+    today = (datetime.now(timezone.utc) + timedelta(hours=APP_TZ_OFFSET_HOURS)).date()
+    try:
+        d_from = _parse_delivery_date(request.args.get("from")) or today.replace(day=1).isoformat()
+        d_to = _parse_delivery_date(request.args.get("to")) or d_from
+    except ValueError as e:
+        conn.close()
+        return jsonify(error=str(e)), 400
+    if d_to < d_from:
+        d_from, d_to = d_to, d_from
+    if (datetime.fromisoformat(d_to) - datetime.fromisoformat(d_from)).days > 62:
+        conn.close()
+        return jsonify(error="Pick a range of up to 2 months"), 400
+    scope = _schedule_scope_location(u)
+    where, params = "1=1", []
+    if scope:
+        where += " AND bo.showroom_location_id=?"; params.append(scope)
+    elif request.args.get("location_id"):
+        where += " AND bo.showroom_location_id=?"; params.append(request.args.get("location_id", type=int))
+    base_where, base_params = where, list(params)
+    where += " AND bo.delivery_date BETWEEN ? AND ?"; params += [d_from, d_to]
+    if request.args.get("include_cancelled") != "1":
+        where += " AND bo.status != 'CANCELLED'"
+    vid = request.args.get("vehicle_id")
+    if vid not in (None, ""):
+        if vid == "0":
+            where += " AND bo.vehicle_id IS NULL"
+        else:
+            where += " AND bo.vehicle_id=?"; params.append(int(vid))
+    orders = _schedule_orders(conn, where, params)
+    unscheduled = _schedule_orders(
+        conn, base_where + " AND bo.status='PENDING' AND (bo.delivery_date IS NULL OR bo.delivery_date='')",
+        base_params)
+    overdue = conn.execute(
+        "SELECT COUNT(*) FROM booked_orders bo WHERE " + base_where
+        + " AND bo.status='PENDING' AND bo.delivery_date < ?", base_params + [today.isoformat()]).fetchone()[0]
+    vehicles = [dict(r) for r in conn.execute(
+        """SELECT id, plate_number, vehicle_type, description, driver, status, capacity FROM vehicles
+           WHERE status != 'INACTIVE' OR id IN (SELECT vehicle_id FROM booked_orders
+                                               WHERE vehicle_id IS NOT NULL AND delivery_date BETWEEN ? AND ?)
+           ORDER BY plate_number""", (d_from, d_to)).fetchall()]
+    drv_sql = "SELECT id, name, location_id FROM users WHERE active=1 AND role='DELIVERY_DRIVER'"
+    drv_params = []
+    if scope:
+        drv_sql += " AND (location_id=? OR location_id IS NULL)"; drv_params.append(scope)
+    drivers = [dict(r) for r in conn.execute(drv_sql + " ORDER BY name", drv_params).fetchall()]
+    out = dict(orders=orders, unscheduled=unscheduled, overdue_pending=overdue,
+               vehicles=vehicles, drivers=drivers, from_date=d_from, to_date=d_to, today=today.isoformat(),
+               scope_location_id=scope,
+               can_schedule=_can_schedule_orders(conn, u), can_load=_can_load_trucks(conn, u))
+    conn.close()
+    return jsonify(out)
+
+
+def _order_in_scope(u, order):
+    scope = _schedule_scope_location(u)
+    return not scope or order["showroom_location_id"] == scope
+
+
+@app.put("/api/booked-orders/<int:oid>/schedule")
+@roles_or_module_required(*DELIVERY_SCHEDULE_ROLES, module="delivery_schedule")
+def set_booked_order_schedule(oid):
+    """Set / move the delivery date (and optional time) of a pending order."""
+    u = session["user"]
+    d = request.get_json(force=True) or {}
+    conn = get_db()
+    if not _can_schedule_orders(conn, u):
+        conn.close()
+        return jsonify(error="Forbidden: only the Order Taker, Supervisor, Dispatcher, Manager or Admin can schedule deliveries"), 403
+    order = conn.execute("SELECT * FROM booked_orders WHERE id=?", (oid,)).fetchone()
+    if not order:
+        conn.close()
+        return jsonify(error="Not found"), 404
+    if not _order_in_scope(u, order):
+        conn.close()
+        return jsonify(error="This order belongs to another location"), 403
+    if order["status"] != "PENDING":
+        conn.close()
+        return jsonify(error=f"{order['order_no']} is already {order['status'].lower()}"), 400
+    try:
+        new_date = _parse_delivery_date(d.get("delivery_date"))
+        new_time = _parse_delivery_time(d.get("delivery_time"))
+    except ValueError as e:
+        conn.close()
+        return jsonify(error=str(e)), 400
+    if not new_date:
+        conn.close()
+        return jsonify(error="Pick the delivery date"), 400
+    conn.execute("UPDATE booked_orders SET delivery_date=?, delivery_time=? WHERE id=?", (new_date, new_time, oid))
+    old = f"{order['delivery_date'] or 'none'}{' ' + order['delivery_time'] if order['delivery_time'] else ''}"
+    audit(conn, "SCHEDULE", "BOOKED_ORDERS", oid,
+          f"{order['order_no']} delivery {old} -> {new_date}{' ' + new_time if new_time else ''}"
+          + (f" (reason: {d.get('reason').strip()[:200]})" if (d.get("reason") or "").strip() else ""))
+    conn.commit()
+    conn.close()
+    return jsonify(ok=True)
+
+
+@app.put("/api/booked-orders/dispatch")
+@roles_or_module_required(*TRUCK_LOADING_ROLES, module="transfers")
+def dispatch_booked_orders():
+    """Load pending orders on a truck and assign the driver:
+    {order_ids: [...], vehicle_id, driver_id, driver_name}. vehicle_id null
+    (and no driver) takes them off the truck. A driver with no login can be
+    typed in driver_name; with neither, the truck's own driver is used."""
+    u = session["user"]
+    d = request.get_json(force=True) or {}
+    ids = [int(x) for x in (d.get("order_ids") or []) if str(x).isdigit()]
+    if not ids:
+        return jsonify(error="Pick at least one order"), 400
+    vehicle_id = d.get("vehicle_id") or None
+    driver_id = d.get("driver_id") or None
+    driver_name = (d.get("driver_name") or "").strip()[:100] or None
+    conn = get_db()
+    vehicle = None
+    if vehicle_id:
+        vehicle = conn.execute("SELECT * FROM vehicles WHERE id=?", (vehicle_id,)).fetchone()
+        if not vehicle:
+            conn.close(); return jsonify(error="Truck not found"), 400
+        if vehicle["status"] in ("MAINTENANCE", "INACTIVE"):
+            conn.close(); return jsonify(error=f"{vehicle['plate_number']} is {vehicle['status'].lower()} — pick another truck"), 400
+    driver = None
+    if driver_id:
+        driver = conn.execute("SELECT * FROM users WHERE id=? AND active=1 AND role='DELIVERY_DRIVER'", (driver_id,)).fetchone()
+        if not driver:
+            conn.close(); return jsonify(error="Pick an active Delivery Driver"), 400
+        driver_name = driver["name"]
+    elif not driver_name and vehicle and (vehicle["driver"] or "").strip():
+        driver_name = vehicle["driver"].strip()
+    if not vehicle and not driver and not driver_name:
+        vehicle_id = driver_id = driver_name = None  # unload
+    orders = conn.execute(f"SELECT * FROM booked_orders WHERE id IN ({','.join('?' * len(ids))})", ids).fetchall()
+    if len(orders) != len(set(ids)):
+        conn.close(); return jsonify(error="One of the orders was not found"), 404
+    for o in orders:
+        if not _order_in_scope(u, o):
+            conn.close(); return jsonify(error=f"{o['order_no']} belongs to another location"), 403
+        if o["status"] != "PENDING":
+            conn.close(); return jsonify(error=f"{o['order_no']} is already {o['status'].lower()}"), 400
+        if not o["delivery_date"]:
+            conn.close(); return jsonify(error=f"{o['order_no']} has no delivery date yet — schedule it first"), 400
+    for o in orders:
+        conn.execute("""UPDATE booked_orders SET vehicle_id=?, driver_id=?, driver_name=?,
+                        dispatched_by=?, dispatched_at=datetime('now') WHERE id=?""",
+                     (vehicle_id, driver_id, driver_name, u["id"] if (vehicle_id or driver_name) else None, o["id"]))
+        if vehicle_id or driver_name:
+            audit(conn, "DISPATCH", "BOOKED_ORDERS", o["id"],
+                  f"{o['order_no']} ({o['delivery_date']}) -> truck {vehicle['plate_number'] if vehicle else 'none'}, "
+                  f"driver {driver_name or 'none'}")
+        else:
+            audit(conn, "UNLOAD", "BOOKED_ORDERS", o["id"], f"{o['order_no']} taken off the truck")
+    # How full the truck is on each of the dates touched.
+    loads = []
+    if vehicle_id:
+        for dt in sorted({o["delivery_date"] for o in orders}):
+            qty = conn.execute(
+                """SELECT COALESCE(SUM(boi.qty),0) FROM booked_order_items boi JOIN booked_orders bo ON bo.id=boi.order_id
+                   WHERE bo.vehicle_id=? AND bo.delivery_date=? AND bo.status != 'CANCELLED'""",
+                (vehicle_id, dt)).fetchone()[0]
+            loads.append(dict(date=dt, qty=qty, capacity=vehicle["capacity"]))
+    conn.commit()
+    conn.close()
+    warning = None
+    over = [l for l in loads if l["capacity"] and l["qty"] > l["capacity"]]
+    if over:
+        warning = "; ".join(f"{vehicle['plate_number']} on {l['date']}: {l['qty']} loaded, capacity {l['capacity']}"
+                            for l in over) + " — over capacity"
+    return jsonify(ok=True, loads=loads, warning=warning)
 
 
 # ---------------------------------------------------------------- public order form
@@ -7557,6 +7827,15 @@ def list_vehicles():
     return jsonify([dict(r) for r in rows])
 
 
+def _vehicle_capacity(d):
+    """How many cylinders the truck carries (optional, blank = not set)."""
+    try:
+        v = int(float(d.get("capacity") or 0))
+    except (TypeError, ValueError):
+        return None
+    return v if v > 0 else None
+
+
 @app.post("/api/vehicles")
 @roles_or_module_required("ADMIN", "MANAGER", module="vehicles")
 def create_vehicle():
@@ -7567,12 +7846,12 @@ def create_vehicle():
     try:
         cur = conn.execute(
             """INSERT INTO vehicles (plate_number, vehicle_type, description, driver, status, odometer,
-                   last_maintenance_date, next_maintenance_date, registration_expiry, insurance_expiry, notes)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                   last_maintenance_date, next_maintenance_date, registration_expiry, insurance_expiry, notes, capacity)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
             (d["plate_number"].strip(), d.get("vehicle_type", ""), d.get("description", ""), d.get("driver", ""),
              d.get("status", "AVAILABLE"), int(d.get("odometer") or 0), d.get("last_maintenance_date") or None,
              d.get("next_maintenance_date") or None, d.get("registration_expiry") or None,
-             d.get("insurance_expiry") or None, d.get("notes", "")),
+             d.get("insurance_expiry") or None, d.get("notes", ""), _vehicle_capacity(d)),
         )
     except Exception as e:
         conn.close()
@@ -7594,11 +7873,13 @@ def update_vehicle(vid):
         return jsonify(error="Not found"), 404
     conn.execute(
         """UPDATE vehicles SET vehicle_type=?, description=?, driver=?, status=?, odometer=?,
-               last_maintenance_date=?, next_maintenance_date=?, registration_expiry=?, insurance_expiry=?, notes=?
+               last_maintenance_date=?, next_maintenance_date=?, registration_expiry=?, insurance_expiry=?, notes=?,
+               capacity=?
            WHERE id=?""",
         (d.get("vehicle_type", ""), d.get("description", ""), d.get("driver", ""), d.get("status", "AVAILABLE"),
          int(d.get("odometer") or 0), d.get("last_maintenance_date") or None, d.get("next_maintenance_date") or None,
-         d.get("registration_expiry") or None, d.get("insurance_expiry") or None, d.get("notes", ""), vid),
+         d.get("registration_expiry") or None, d.get("insurance_expiry") or None, d.get("notes", ""),
+         _vehicle_capacity(d), vid),
     )
     audit(conn, "UPDATE", "VEHICLES", vid)
     conn.commit()
@@ -7614,7 +7895,7 @@ def delete_vehicle(vid):
         cur = conn.execute("DELETE FROM vehicles WHERE id=?", (vid,))
     except sqlite3.IntegrityError:
         conn.close()
-        return jsonify(error="Can't delete — this vehicle is referenced by a hauling schedule entry and can't be deleted — remove those first."), 400
+        return jsonify(error="Can't delete — this vehicle is used in the hauling schedule or loaded with booked orders. Set its status to INACTIVE instead."), 400
     if cur.rowcount == 0:
         conn.close()
         return jsonify(error="Not found"), 404

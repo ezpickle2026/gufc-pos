@@ -66,6 +66,7 @@ const NAV = [
   { id: "sales", label: "Sales", icon: "\u{1F9FE}", module: "sales" },
   { id: "eod_report", label: "End of Day Report", icon: "\u{1F4B5}", module: "eod_report" },
   { id: "booked_orders", label: "Booked Orders", icon: "\u{1F4CB}", module: "booked_orders" },
+  { id: "delivery_schedule", label: "Delivery Schedule", icon: "\u{1F4C5}", module: "delivery_schedule" },
 
   { section: "Customers & Money" },
   { id: "customers", label: "Customers", icon: "\u{1F465}", module: "customers" },
@@ -190,6 +191,7 @@ function render() {
     customer_growth: renderCustomerGrowth, sales_targets: renderSalesTargets, stock_import: renderStockImport,
     driver_deliveries: renderDriverDeliveries, delivery_assign: renderDeliveryAssign,
     client_pin: renderClientPin, client_map: renderClientMap, remittances: renderRemittances,
+    delivery_schedule: renderDeliverySchedule,
   };
   (views[state.view] || renderDashboard)(c);
 }
@@ -2812,7 +2814,24 @@ async function renderStockImport(c) {
   load();
 }
 
+const dispatchTabState = { tab: "transfers" };
 async function renderTransfers(c) {
+  // Two tabs: stock transfers between locations, and loading the day's
+  // booked orders on the trucks (see delivery.js).
+  c.innerHTML = `<div class="card" style="margin-bottom:12px;display:flex;gap:6px;flex-wrap:wrap;padding:10px 12px">
+      <button class="btn small dspTab" data-t="loading">\u{1F69A} Truck Loading (Booked Orders)</button>
+      <button class="btn small dspTab" data-t="transfers">\u{1F4E6} Transfers / Stock Dispatch</button>
+    </div><div id="dspBody"></div>`;
+  c.querySelectorAll(".dspTab").forEach(b => {
+    b.classList.toggle("green", b.dataset.t === dispatchTabState.tab);
+    b.addEventListener("click", () => { dispatchTabState.tab = b.dataset.t; renderTransfers(c); });
+  });
+  const body = document.getElementById("dspBody");
+  if (dispatchTabState.tab === "loading") return renderTruckLoading(body);
+  return renderStockTransfers(body);
+}
+
+async function renderStockTransfers(c) {
   c.innerHTML = `<div style="margin-bottom:12px;display:flex;gap:8px">
     <button class="btn green" id="newXferBtn">+ New Transfer / Dispatch</button>
     ${hasModule("stock_import") ? `<button class="btn" id="importStockBtn">+ Import Stock from Supplier</button>` : ""}
@@ -4248,14 +4267,15 @@ async function renderVehicles(c) {
   async function load() {
     const rows = await api("/vehicles");
     document.getElementById("vehTable").innerHTML = `<div class="table-wrap"><table><thead><tr>
-      <th>Plate #</th><th>Type</th><th>Driver</th><th>Status</th><th>Odometer</th><th>Next Maintenance</th><th>Reg. Expiry</th><th></th>
+      <th>Plate #</th><th>Type</th><th>Driver</th><th>Capacity</th><th>Status</th><th>Odometer</th><th>Next Maintenance</th><th>Reg. Expiry</th><th></th>
     </tr></thead><tbody>
       ${rows.length ? rows.map(v => `<tr><td>${esc(v.plate_number)}</td><td>${esc(v.vehicle_type || "")}</td><td>${esc(v.driver || "")}</td>
+        <td>${v.capacity ? `${v.capacity} cyl.` : "—"}</td>
         <td><span class="badge ${statusColor(v.status)}">${v.status}</span></td><td>${v.odometer || 0}</td>
         <td>${v.next_maintenance_date || "—"}</td><td>${v.registration_expiry || "—"}</td>
         <td style="display:flex;gap:6px"><button class="btn small" onclick="editVehicle(${v.id})">Edit</button>
           <button class="btn small danger" onclick="deleteVehicle(${v.id})">Delete</button></td></tr>`).join("")
-        : `<tr><td colspan="8" style="color:var(--muted)">No vehicles yet.</td></tr>`}
+        : `<tr><td colspan="9" style="color:var(--muted)">No vehicles yet.</td></tr>`}
     </tbody></table></div>`;
   }
   function formFields(v = {}) {
@@ -4263,6 +4283,7 @@ async function renderVehicles(c) {
       <div class="field"><label>Plate Number</label><input id="vPlate" value="${esc(v.plate_number || "")}" ${v.id ? "disabled" : ""}></div>
       <div class="field"><label>Vehicle Type</label><input id="vType" value="${esc(v.vehicle_type || "")}" placeholder="e.g. 6-Wheeler Truck"></div>
       <div class="field"><label>Driver</label><input id="vDriver" value="${esc(v.driver || "")}"></div>
+      <div class="field"><label>Load Capacity (cylinders, optional)</label><input type="number" min="0" id="vCapacity" value="${v.capacity || ""}" placeholder="e.g. 60"></div>
       <div class="field"><label>Status</label><select id="vStatus">
         ${["AVAILABLE", "DISPATCHED", "IN TRANSIT", "MAINTENANCE", "INACTIVE"].map(s => `<option value="${s}" ${v.status === s ? "selected" : ""}>${s}</option>`).join("")}
       </select></div>
@@ -4279,6 +4300,7 @@ async function renderVehicles(c) {
       plate_number: document.getElementById("vPlate").value.trim(),
       vehicle_type: document.getElementById("vType").value,
       driver: document.getElementById("vDriver").value,
+      capacity: document.getElementById("vCapacity").value,
       status: document.getElementById("vStatus").value,
       odometer: document.getElementById("vOdo").value,
       last_maintenance_date: document.getElementById("vLastMaint").value,
@@ -4738,7 +4760,8 @@ async function renderBookedOrders(c) {
         <button class="btn small" id="copyLinkBtn">Copy Link</button>
       </div>
     </div>` : ""}
-    <div style="margin-bottom:12px">${canCreate ? `<button class="btn green" id="newOrderBtn">+ Book Order</button>` : ""}</div>
+    <div style="margin-bottom:12px;display:flex;gap:8px;flex-wrap:wrap">${canCreate ? `<button class="btn green" id="newOrderBtn">+ Book Order</button>` : ""}
+      ${hasModule("delivery_schedule") || canCreate ? `<button class="btn" id="ordCalBtn">\u{1F4C5} Delivery Schedule (Calendar)</button>` : ""}</div>
     <div class="card" style="margin-bottom:12px">
       <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
         <input type="search" id="ordQ" placeholder="Search order #, customer, phone, address, location or product..." value="${esc(ov.q)}" style="flex:1;min-width:220px">
@@ -4768,6 +4791,8 @@ async function renderBookedOrders(c) {
     Object.assign(ov, { q: "", from: "", to: "", status: "", order: "newest", page: 1 });
     renderBookedOrders(c);
   });
+  const calBtn = document.getElementById("ordCalBtn");
+  if (calBtn) calBtn.addEventListener("click", () => switchView("delivery_schedule"));
   if (canCreate) {
     document.getElementById("copyLinkBtn").addEventListener("click", () => {
       navigator.clipboard.writeText(publicUrl).then(() => toast("Link copied", "success"));
@@ -4806,10 +4831,15 @@ async function renderBookedOrders(c) {
       document.getElementById("opPage").onchange = (e) => go(parseInt(e.target.value) || 1);
     }
     document.getElementById("ordTable").innerHTML = `<div class="table-wrap"><table><thead><tr>
-      <th>Order #</th><th>Date</th><th>Customer</th><th>Source</th><th>Location</th><th>Items</th><th>Booked By</th><th>Status</th><th></th>
+      <th>Order #</th><th>Date</th><th>Delivery</th><th>Customer</th><th>Source</th><th>Location</th><th>Items</th><th>Booked By</th><th>Status</th><th></th>
     </tr></thead><tbody>
       ${rows.length ? rows.map(o => `<tr>
         <td>${o.order_no}</td><td>${o.order_date}</td>
+        <td style="white-space:nowrap">${o.delivery_date
+          ? `<b>${esc(dsFmtDate(o.delivery_date))}</b>${o.delivery_time ? ` ${esc(dsFmtTime(o.delivery_time))}` : ""}
+             ${o.status === "PENDING" && o.delivery_date < dsToday() ? ' <span class="badge danger">Overdue</span>' : ""}
+             ${o.vehicle_plate || o.driver_display ? `<br><span style="font-size:11.5px;color:var(--muted)">\u{1F69A} ${esc(o.vehicle_plate || "No truck")}${o.driver_display ? " &middot; " + esc(o.driver_display) : ""}</span>` : (o.status === "PENDING" ? '<br><span style="font-size:11.5px;color:var(--muted)">Not loaded yet</span>' : "")}`
+          : (o.status === "PENDING" ? '<span class="badge danger">No date</span>' : "—")}</td>
         <td>${esc(o.customer_name || o.customer_name_freeform || "—")}${o.customer_phone ? " (" + esc(o.customer_phone) + ")" : ""}
           ${o.delivery_address ? `<br><span style="color:var(--muted);font-size:11.5px">${esc(o.delivery_address)}</span>` : ""}</td>
         <td><span class="badge ${o.source === 'CUSTOMER' ? 'warn' : 'blue'}">${o.source === 'CUSTOMER' ? (o.customer_id ? 'Portal' : 'Online') : 'Staff'}</span></td>
@@ -4818,15 +4848,17 @@ async function renderBookedOrders(c) {
         <td>${esc(o.created_by_name || "—")}</td>
         <td><span class="badge ${statusColor(o.status)}">${o.status}</span></td>
         <td style="display:flex;gap:6px;flex-wrap:wrap">
+          ${canAssign && o.status === "PENDING" ? `<button class="btn small" onclick="scheduleBookedOrder(${o.id}, '${esc(o.order_no)}', '${o.delivery_date || ""}', '${o.delivery_time || ""}', () => window.__ordReload && window.__ordReload())">\u{1F4C5} ${o.delivery_date ? "Move Date" : "Set Date"}</button>` : ""}
           ${canAssign && o.status === "PENDING" ? `<button class="btn small" onclick="assignOrderLocation(${o.id}, ${o.showroom_location_id || 'null'})">${o.showroom_location_id ? 'Reassign' : 'Assign'}</button>` : ""}
           ${o.status === "PENDING" ? (isAttendant
               ? `<button class="btn small green" onclick="updateOrderStatus(${o.id}, 'FULFILLED')">Mark Fulfilled</button>`
               : `<button class="btn small green" onclick="updateOrderStatus(${o.id}, 'FULFILLED')">Fulfill</button>
                  <button class="btn small danger" onclick="updateOrderStatus(${o.id}, 'CANCELLED')">Cancel</button>`) : ""}
         </td>
-      </tr>`).join("") : `<tr><td colspan="9" style="color:var(--muted)">${ov.q || ov.status || ov.from || ov.to ? "No booked orders match these filters." : `No booked orders${isAttendant ? " for your location" : ""} yet.`}</td></tr>`}
+      </tr>`).join("") : `<tr><td colspan="10" style="color:var(--muted)">${ov.q || ov.status || ov.from || ov.to ? "No booked orders match these filters." : `No booked orders${isAttendant ? " for your location" : ""} yet.`}</td></tr>`}
     </tbody></table></div>`;
   }
+  window.__ordReload = load;
   window.updateOrderStatus = async (id, status) => {
     try { await api(`/booked-orders/${id}`, { method: "PUT", body: { status } }); toast(`Order ${status.toLowerCase()}`, "success"); load(); }
     catch (e) {}
@@ -4859,6 +4891,10 @@ async function renderBookedOrders(c) {
         <div class="field"><label>Or Caller Name</label><input id="oCallerName" placeholder="If no account on file"></div>
         <div class="field"><label>Phone Number</label><input id="oPhone"></div>
         <div class="field"><label>Delivery Address</label><input id="oAddress"></div>
+        <div style="display:flex;gap:10px;flex-wrap:wrap">
+          <div class="field" style="flex:1;min-width:150px"><label>Delivery Date</label><input type="date" id="oDelDate" value="${dsToday()}"></div>
+          <div class="field" style="flex:1;min-width:120px"><label>Time (optional)</label><input type="time" id="oDelTime"></div>
+        </div>
         <div class="field"><label>Assign to Location</label><select id="oShowroom">${locationOptions}</select></div>
         <div class="field"><label>Products</label>
           <div id="oItemRows"></div>
@@ -4888,8 +4924,11 @@ async function renderBookedOrders(c) {
             qty: r.querySelector(".oItemQty").value,
           })).filter(i => parseInt(i.qty) > 0);
           if (!items.length) { toast("Add at least one product", "error"); return; }
+          if (!document.getElementById("oDelDate").value) { toast("Set the delivery date", "error"); return; }
           try {
             await api("/booked-orders", { method: "POST", body: {
+              delivery_date: document.getElementById("oDelDate").value,
+              delivery_time: document.getElementById("oDelTime").value,
               customer_id: document.getElementById("oCust").value || null,
               customer_name_freeform: document.getElementById("oCallerName").value,
               customer_phone: document.getElementById("oPhone").value,
@@ -5134,6 +5173,7 @@ async function renderRoles(c) {
       client_pin: "Pin Client Location (delivery team pins the client's location by GPS)",
       client_map: "Client Map (all pinned clients on a map, colour per category)",
       remittances: "Remittance & Deposits (remittances, cheques, bank deposits, other cash, reconciliation)",
+      delivery_schedule: "Delivery Schedule (calendar of booked-order deliveries and truck loads)",
     };
     openModal(`${locked ? "View" : "Edit"} Modules — ${name}`, `
       ${locked ? `<p style="color:var(--muted);font-size:13px">${name === "OPERATION_HEAD" ? "Operation Head always has full access to every module (everything except the System Reset)" : "Admin always has full access to every module"} — this can't be changed.</p>` : ""}
