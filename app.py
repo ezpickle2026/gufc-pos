@@ -26,6 +26,19 @@ app.secret_key = os.environ.get("SESSION_SECRET", "dev-secret-change-me")
 app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax")
 
 
+@app.after_request
+def _no_stale_app_code(resp):
+    """Make browsers (and the home-screen app) re-check the page, scripts and
+    styles on every load, so every role sees new screens right after an update
+    instead of an old cached copy (e.g. a Book Order form without Delivery
+    Date). Unchanged files still come back as a cheap 304."""
+    p = request.path
+    if p in ("/", "/order", "/portal") or p.endswith((".js", ".css", ".html", ".json")):
+        if not p.startswith("/api/"):
+            resp.headers["Cache-Control"] = "no-cache"
+    return resp
+
+
 @app.teardown_request
 def _close_db_connections(exc=None):
     close_request_connections()
