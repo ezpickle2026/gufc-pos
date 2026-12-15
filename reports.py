@@ -949,3 +949,73 @@ def sections_xlsx_response(tables, filename, title=None):
     buf.seek(0)
     return send_file(buf, as_attachment=True, download_name=filename,
                      mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+
+# ---------------------------------------------------------------- supplier's certification
+# The signed Supplier's Certification (For Retailer) template, with the
+# customer's details typed onto its blank lines. Positions are in PDF points
+# on the template's legal page (612 x 1008): (x_left, x_right, baseline_y).
+SUPPLIER_CERT_TEMPLATE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                      "pdf_templates", "supplier_certificate_template.pdf")
+_CERT_FIELDS = {
+    "name": (157, 315, 1008 - 264.3),
+    "business_name": (417, 553, 1008 - 264.3),
+    "address": (114, 307, 1008 - 278.5),
+    "issued_to": (303, 492, 1008 - 574.1),
+    "day": (123, 163, 1008 - 622.8),
+    "month_year": (176, 246, 1008 - 622.8),
+}
+
+
+def _ordinal(n):
+    suffix = "th" if 10 <= n % 100 <= 20 else {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
+    return f"{n}{suffix}"
+
+
+def supplier_certificate_pdf(customer, issued_date, filename):
+    """Fill the Supplier's Certification for one customer. Each value is
+    centred on its blank line and shrunk until it fits the line."""
+    from pypdf import PdfReader, PdfWriter
+    from reportlab.pdfgen import canvas as rl_canvas
+
+    values = {
+        "name": customer.get("name") or "",
+        "business_name": customer.get("business_name") or "",
+        "address": customer.get("address") or "",
+        "issued_to": customer.get("name") or "",
+        "day": _ordinal(issued_date.day) + " day",
+        "month_year": issued_date.strftime("%B %Y"),
+    }
+    reader = PdfReader(SUPPLIER_CERT_TEMPLATE)
+    page = reader.pages[0]
+    w, h = float(page.mediabox.width), float(page.mediabox.height)
+
+    overlay = io.BytesIO()
+    c = rl_canvas.Canvas(overlay, pagesize=(w, h))
+    for key, (x0, x1, y) in _CERT_FIELDS.items():
+        text = " ".join(str(values[key]).split())
+        if not text:
+            continue
+        font, size = "Helvetica-Bold", 10.0
+        while size > 5 and stringWidth(text, font, size) > (x1 - x0):
+            size -= 0.25
+        while stringWidth(text, font, size) > (x1 - x0) and len(text) > 1:
+            text = text[:-2].rstrip() + "…"
+        # White-out the underscores the text sits on, so it reads cleanly.
+        c.setFillColor(colors.white)
+        c.rect(x0 - 1, y - 2.5, x1 - x0 + 2, 11, stroke=0, fill=1)
+        c.setFillColor(colors.black)
+        c.setFont(font, size)
+        c.drawCentredString((x0 + x1) / 2, y, text)
+        c.setLineWidth(0.6)
+        c.line(x0, y - 1.5, x1, y - 1.5)
+    c.save()
+    overlay.seek(0)
+
+    page.merge_page(PdfReader(overlay).pages[0])
+    writer = PdfWriter()
+    writer.add_page(page)
+    out = io.BytesIO()
+    writer.write(out)
+    out.seek(0)
+    return send_file(out, as_attachment=False, download_name=filename, mimetype="application/pdf")

@@ -2018,6 +2018,7 @@ async function renderCustomers(c) {
         <td><span class="badge ${cu.status === 'ACTIVE' ? 'green' : 'gray'}">${cu.status}</span>
           ${cu.portal_username ? `<br><span class="badge ${cu.portal_active ? 'blue' : 'gray'}" title="Portal username: ${esc(cu.portal_username)}">Portal${cu.portal_active ? "" : " (off)"}</span>` : ""}</td>
         <td style="display:flex;gap:6px">
+          <a class="btn small" href="/api/customers/${cu.id}/supplier-certificate" target="_blank" rel="noopener" title="Supplier's Certification (For Retailer) for this customer, dated today">Certificate</a>
           <button class="btn small" onclick="openCustomerLedger(${cu.id})">Ledger / SOA</button>
           ${canPortal ? `<button class="btn small" onclick="openPortalLogin(${cu.id})">Portal Login</button>` : ""}
           ${canRate && isCommercialCat(cu.category) ? `<button class="btn small" onclick="openCommercialRate(${cu.id})">Rate</button>` : ""}

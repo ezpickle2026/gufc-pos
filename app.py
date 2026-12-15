@@ -16,7 +16,7 @@ from flask import Flask, request, jsonify, session, send_from_directory, Respons
 from werkzeug.security import generate_password_hash, check_password_hash
 
 from db import get_db, init_db, close_request_connections, ADMIN_LIKE_ROLES
-from reports import (xlsx_response, pdf_table_response, sections_pdf_response, sections_xlsx_response, soa_pdf_response, commercial_billing_pdf, eod_pdf_response,
+from reports import (xlsx_response, pdf_table_response, sections_pdf_response, sections_xlsx_response, soa_pdf_response, supplier_certificate_pdf, commercial_billing_pdf, eod_pdf_response,
                      eod_xlsx_response, swapped_pdf_response, swapped_xlsx_response,
                      customer_growth_pdf_response, customer_growth_xlsx_response,
                      customer_kg_pdf_response, customer_kg_xlsx_response)
@@ -1129,6 +1129,26 @@ def customer_statement_export(cid):
     conn.close()
     fname = f"SOA-{cust['account_no']}-{datetime.now().strftime('%Y%m%d')}.pdf"
     return soa_pdf_response(dict(cust), entries, beginning, ending, fname, **parts)
+
+
+@app.get("/api/customers/<int:cid>/supplier-certificate")
+@login_required
+def customer_supplier_certificate(cid):
+    """Supplier's Certification (For Retailer) for this customer, dated today
+    (Philippine time) unless ?date=YYYY-MM-DD is given."""
+    conn = get_db()
+    cust = conn.execute("SELECT * FROM customers WHERE id=?", (cid,)).fetchone()
+    conn.close()
+    if not cust:
+        return jsonify(error="Not found"), 404
+    issued = (datetime.now(timezone.utc) + timedelta(hours=APP_TZ_OFFSET_HOURS)).date()
+    if request.args.get("date"):
+        try:
+            issued = datetime.strptime(request.args["date"], "%Y-%m-%d").date()
+        except ValueError:
+            return jsonify(error="Invalid date"), 400
+    safe = re.sub(r"[^A-Za-z0-9-]+", "_", cust["account_no"])
+    return supplier_certificate_pdf(dict(cust), issued, f"Supplier-Certificate-{safe}-{issued:%Y%m%d}.pdf")
 
 
 # ---------------------------------------------------------------- booked orders
