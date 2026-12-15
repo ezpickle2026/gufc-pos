@@ -1131,6 +1131,10 @@ def customer_statement_export(cid):
     return soa_pdf_response(dict(cust), entries, beginning, ending, fname, **parts)
 
 
+# Only retailer accounts get a Supplier's Certification (not Commercial / DOMCOM).
+SUPPLIER_CERT_CATEGORIES = ("MRTO", "ERTO", "SOLUS")
+
+
 @app.get("/api/customers/<int:cid>/supplier-certificate")
 @login_required
 def customer_supplier_certificate(cid):
@@ -1141,6 +1145,8 @@ def customer_supplier_certificate(cid):
     conn.close()
     if not cust:
         return jsonify(error="Not found"), 404
+    if (cust["category"] or "").strip().upper() not in SUPPLIER_CERT_CATEGORIES:
+        return jsonify(error="Supplier's Certification is only for MRTO, ERTO and Solus customers"), 400
     issued = (datetime.now(timezone.utc) + timedelta(hours=APP_TZ_OFFSET_HOURS)).date()
     if request.args.get("date"):
         try:
