@@ -132,19 +132,28 @@ function dsOpenLoadModal(orders, data, onDone) {
 
 function dsPrintLoadingSheet(date, truckLabel, driver, orders) {
   const totals = dsProductTotals(orders);
-  printDocument(`<div style="font-family:Arial,sans-serif;font-size:12px;color:#000">
+  printDocument(`<style>
+      .ds-sheet table{width:100%;border-collapse:collapse;table-layout:fixed;font-size:11px}
+      .ds-sheet th,.ds-sheet td{border:1px solid #000;padding:4px 5px;white-space:normal;overflow-wrap:anywhere;word-break:break-word;vertical-align:top;text-align:left;color:#000}
+      .ds-sheet th{background:#eee;font-size:10px;font-weight:700;text-transform:uppercase}
+      .ds-sheet tr{page-break-inside:avoid;break-inside:avoid}
+      .ds-sheet thead{display:table-header-group}
+      @page{size:A4 portrait;margin:10mm}
+    </style>
+    <div class="ds-sheet" style="font-family:Arial,sans-serif;font-size:12px;color:#000">
     <div style="display:flex;align-items:center;gap:10px;margin-bottom:6px">
       <img src="/images/logo.png" style="width:46px;height:46px;object-fit:contain">
       <div><div style="font-size:16px;font-weight:700">TRUCK LOADING / DELIVERY SHEET</div>
         <div>Delivery date: <b>${esc(dsFmtDate(date, true))}</b></div></div>
     </div>
     <div style="margin:6px 0 10px">Truck: <b>${esc(truckLabel)}</b> &nbsp;&nbsp; Driver: <b>${esc(driver || "________________")}</b> &nbsp;&nbsp; Orders: <b>${orders.length}</b></div>
-    <table style="width:100%;border-collapse:collapse" border="1" cellpadding="4">
-      <thead><tr style="background:#eee"><th>#</th><th>Order #</th><th>Time</th><th>Customer / Address / Phone</th><th>Items</th><th>Qty</th><th style="width:130px">Received by / Signature</th></tr></thead>
+    <table>
+      <colgroup><col style="width:4%"><col style="width:18%"><col style="width:7%"><col style="width:35%"><col style="width:13%"><col style="width:6%"><col style="width:17%"></colgroup>
+      <thead><tr><th>#</th><th>Order #</th><th>Time</th><th>Customer / Address / Phone</th><th>Items</th><th style="text-align:center">Qty</th><th>Received by / Signature</th></tr></thead>
       <tbody>${orders.map((o, i) => `<tr>
-        <td>${i + 1}</td><td>${esc(o.order_no)}</td><td>${esc(dsFmtTime(o.delivery_time))}</td>
+        <td>${i + 1}</td><td style="white-space:nowrap;overflow-wrap:normal;word-break:normal">${esc(o.order_no)}</td><td>${esc(dsFmtTime(o.delivery_time))}</td>
         <td><b>${esc(dsCustomer(o))}</b>${o.delivery_address || o.customer_address ? `<br>${esc(o.delivery_address || o.customer_address)}` : ""}${o.customer_phone ? `<br>${esc(o.customer_phone)}` : ""}${o.notes ? `<br><i>${esc(o.notes)}</i>` : ""}</td>
-        <td>${dsItems(o)}</td><td style="text-align:center">${o.total_qty}</td><td></td></tr>`).join("")}</tbody>
+        <td>${dsItems(o)}</td><td style="text-align:center;font-weight:700">${o.total_qty}</td><td style="height:38px"></td></tr>`).join("")}</tbody>
     </table>
     <div style="margin-top:10px"><b>Total load:</b> ${totals.map(([p, q]) => `${esc(p)} x${q}`).join(", ") || "—"} &nbsp; (<b>${orders.reduce((a, o) => a + o.total_qty, 0)}</b> items)</div>
     <div style="display:flex;gap:40px;margin-top:40px">
