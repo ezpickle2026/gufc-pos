@@ -18,6 +18,8 @@ function cbTiersText(tiers) {
   return (tiers || []).map(t => `${t.min}${t.max != null ? "–" + t.max : " and above"} tanks: ${money(t.rate)}/tank`).join(" · ");
 }
 function cbCanManage() { return isAdminLike() || state.user.role === "MANAGER"; }
+// Beginning balance: once per customer, System Admin and Accounting only.
+function cbCanOpening() { return ["ADMIN", "ACCOUNTING"].includes(state.user.role); }
 function cbCanPost() { return isAdminLike() || ["MANAGER", "ACCOUNTING"].includes(state.user.role) || hasModule("cashback"); }
 function cbWide(mb, w = "980px") {
   const m = mb && mb.closest(".modal");
@@ -40,6 +42,7 @@ async function renderCashback(c) {
       <span style="flex:1"></span>
       <a class="btn small" id="cbXlsx">Excel</a><a class="btn small" id="cbPdf">PDF</a>
       <button class="btn small" id="cbPrint">\u{1F5A8} Print</button>
+      ${cbCanOpening() ? `<button class="btn small green" id="cbOpening">+ Beginning balance</button>` : ""}
       ${cbCanManage() ? `<button class="btn small" id="cbSettings">\u2699 Settings</button>` : ""}
     </div>
     <div class="card" style="margin-bottom:12px;font-size:13px" id="cbInfo"></div>
@@ -119,6 +122,8 @@ async function renderCashback(c) {
   c.querySelector("#cbGo").addEventListener("click", load);
   c.querySelector("#cbQ").addEventListener("keydown", e => { if (e.key === "Enter") load(); });
   c.querySelector("#cbPrint").addEventListener("click", () => data && printDocument(cashbackReportHtml(data)));
+  const ob = c.querySelector("#cbOpening");
+  if (ob) ob.addEventListener("click", () => openCashbackPickCustomer(load));
   const sb = c.querySelector("#cbSettings");
   if (sb) sb.addEventListener("click", () => openCashbackSettings(settings, () => renderCashback(c)));
   load();
@@ -169,6 +174,8 @@ async function openCashbackStatement(cid, done) {
         <div style="font-size:22px;font-weight:800;color:var(--green-dark)">${money(d.balance_now)}</div>
         <div style="font-size:11.5px;color:var(--muted)">used at ${money(d.apply_rate)} per tank on each order</div></div>
     </div>
+    ${d.opening ? `<div style="font-size:12.5px;color:var(--muted);margin-bottom:8px">Beginning balance entered: <b>${money(d.opening.amount)}</b>
+      as of ${esc(d.opening.entry_date)}${d.opening.created_by_name ? " by " + esc(d.opening.created_by_name) : ""} (once only — use a Correction to fix it).</div>` : ""}
     ${d.eligible ? `<div class="card" style="background:var(--bg);margin-bottom:10px;font-size:13px">
       <b>${esc(d.month_label)} so far:</b> ${d.month_tanks} tank(s)
       ${d.month_rate > 0 ? ` → <b>${money(d.month_earned)}</b> cashback (${money(d.month_rate)}/tank), credited on the 1st of next month` : " — not yet in a tier"}
@@ -184,13 +191,14 @@ async function openCashbackStatement(cid, done) {
       <button class="btn small" id="cbsGo">Show</button><span style="flex:1"></span>
       <a class="btn small" href="${exp("xlsx")}">Excel</a><a class="btn small" href="${exp("pdf")}">PDF</a>
       <button class="btn small" id="cbsPrint">\u{1F5A8} Print</button>
+      ${cbCanOpening() && !d.opening ? `<button class="btn small green" id="cbsOpening">+ Beginning balance</button>` : ""}
       ${cbCanPost() ? `<button class="btn small" id="cbsManual">\u00B1 Correction</button>` : ""}
     </div>
     <div class="table-wrap" style="max-height:42vh;overflow:auto"><table><thead><tr><th>Date</th><th>Type</th><th>Details</th>
       <th style="text-align:right">Credit</th><th style="text-align:right">Used</th><th style="text-align:right">Balance</th></tr></thead><tbody>
       <tr><td></td><td colspan="4"><i>Beginning balance</i></td><td style="text-align:right">${money(d.beginning)}</td></tr>
       ${d.entries.map(e => {
-        const [lab, cls] = CB_TYPE[e.type] || [e.type, "gray"];
+        const [lab, cls] = e.opening ? ["Beginning balance", "green"] : (CB_TYPE[e.type] || [e.type, "gray"]);
         return `<tr><td>${esc(e.entry_date)}</td><td><span class="badge ${cls}">${lab}</span></td>
           <td style="white-space:normal;font-size:12.5px">${esc(e.notes || "")}${e.sale_no ? `<br><span style="color:var(--muted)">${esc(e.sale_no)}${e.sale_status === "VOIDED" ? " (voided)" : ""}</span>` : ""}
             ${e.created_by_name ? `<br><span style="color:var(--muted);font-size:11px">by ${esc(e.created_by_name)}</span>` : ""}</td>
@@ -209,6 +217,8 @@ async function openCashbackStatement(cid, done) {
       try { d = await fetchIt(); mb.innerHTML = body(); mount(mb); } catch (e) {}
     });
     mb.querySelector("#cbsPrint").addEventListener("click", () => printDocument(cashbackStatementHtml(d)));
+    const obtn = mb.querySelector("#cbsOpening");
+    if (obtn) obtn.addEventListener("click", () => openCashbackOpening(d, () => { done && done(); openCashbackStatement(cid, done); }));
     const mbtn = mb.querySelector("#cbsManual");
     if (mbtn) mbtn.addEventListener("click", () => openCashbackManual(d, () => { done && done(); openCashbackStatement(cid, done); }));
   };
@@ -224,7 +234,7 @@ function cashbackStatementHtml(d) {
       ${c.business_name ? " · " + esc(c.business_name) : ""}<br>Address: ${esc(c.address || "")}</div>
     <table><thead><tr><th>Date</th><th>Type</th><th>Details</th><th>Sale #</th><th>Credit</th><th>Used</th><th>Balance</th></tr></thead><tbody>
     <tr><td></td><td colspan="5">Beginning balance</td><td class="r">${m(d.beginning)}</td></tr>
-    ${d.entries.map(e => `<tr><td>${esc(e.entry_date)}</td><td>${(CB_TYPE[e.type] || [e.type])[0]}</td><td>${esc(e.notes || "")}</td>
+    ${d.entries.map(e => `<tr><td>${esc(e.entry_date)}</td><td>${e.opening ? "Beginning balance" : (CB_TYPE[e.type] || [e.type])[0]}</td><td>${esc(e.notes || "")}</td>
       <td>${esc(e.sale_no || "")}</td><td class="r">${e.amount > 0 ? m(e.amount) : ""}</td><td class="r">${e.amount < 0 ? m(-e.amount) : ""}</td>
       <td class="r">${m(e.balance)}</td></tr>`).join("")}
     <tr class="tot"><td></td><td colspan="5">Ending balance</td><td class="r">${m(d.ending)}</td></tr></tbody></table>
@@ -251,6 +261,66 @@ function openCashbackManual(d, done) {
         await api(`/cashback/customers/${c.id}/manual`, { method: "POST", body: {
           amount: amt, reason: document.getElementById("cmReason").value, date: document.getElementById("cmDate").value } });
         closeModal(); toast("Saved", "success"); done && done();
+      } catch (err) { e.target.disabled = false; }
+    });
+  });
+}
+
+// Pick any customer (even one with no tanks yet) to enter the beginning balance.
+function openCashbackPickCustomer(done) {
+  openModal("Cashback beginning balance — choose customer", `
+    <div class="field"><label>Search customer</label><input id="cpQ" placeholder="Name, business, account #"></div>
+    <div id="cpList" style="max-height:50vh;overflow:auto;font-size:13px"></div>
+    <div class="modal-actions"><button class="btn" onclick="closeModal()">Close</button></div>`, (mb) => {
+    const inp = mb.querySelector("#cpQ"), list = mb.querySelector("#cpList");
+    let timer = null;
+    const search = async () => {
+      const q = inp.value.trim();
+      if (q.length < 2) { list.innerHTML = `<p style="color:var(--muted)">Type at least 2 letters.</p>`; return; }
+      let rows = [];
+      try { rows = await api("/customers?q=" + encodeURIComponent(q)); } catch (e) { return; }
+      list.innerHTML = rows.length ? rows.slice(0, 50).map(r => `<div style="display:flex;gap:8px;align-items:center;padding:6px 0;border-bottom:1px solid var(--border)">
+          <div style="flex:1"><b>${esc(r.name)}</b> <span style="color:var(--muted)">${esc(r.account_no || "")} · ${esc(r.category || "")}</span>
+            ${r.business_name ? `<br><span style="font-size:11.5px;color:var(--muted)">${esc(r.business_name)}</span>` : ""}</div>
+          <button class="btn small cpPick" data-id="${r.id}">Choose</button></div>`).join("")
+        : `<p style="color:var(--muted)">No customer found.</p>`;
+      list.querySelectorAll(".cpPick").forEach(b => b.addEventListener("click", async () => {
+        let d;
+        try { d = await api(`/cashback/customers/${b.dataset.id}`); } catch (e) { return; }
+        if (d.opening) {
+          toast(`Beginning balance already entered for ${d.customer.name} (${money(d.opening.amount)} as of ${d.opening.entry_date})`, "error");
+          return;
+        }
+        openCashbackOpening(d, done);
+      }));
+    };
+    inp.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(search, 250); });
+    search();
+    inp.focus();
+  });
+}
+
+function openCashbackOpening(d, done) {
+  const c = d.customer;
+  openModal(`Cashback beginning balance — ${esc(c.name)}`, `
+    <p style="margin-top:0;font-size:13px;color:var(--muted)">The cashback this customer already has (e.g. from before the system).
+      <b>It can be entered only once</b> for each customer and cannot be edited after — a mistake is fixed with a Correction.
+      Balance now: <b>${money(d.balance_now)}</b>.</p>
+    <div class="grid grid-2">
+      <div class="field"><label>Beginning balance</label><input type="number" id="coAmt" min="0" step="0.01"></div>
+      <div class="field"><label>As of (date)</label><input type="date" id="coDate" value="${esc(memoToday())}"></div>
+    </div>
+    <div class="field"><label>Notes (optional)</label><input id="coNotes" maxlength="300" placeholder="e.g. From old records, as of Nov 30"></div>
+    <div class="modal-actions"><button class="btn" onclick="closeModal()">Cancel</button><button class="btn green" id="coSave">Save</button></div>`, () => {
+    document.getElementById("coSave").addEventListener("click", async (e) => {
+      const amt = parseFloat(document.getElementById("coAmt").value) || 0;
+      if (amt <= 0) { toast("Type the beginning balance", "error"); return; }
+      if (!confirm(`Enter ${money(amt)} as the beginning cashback balance of ${c.name}? This can only be done once.`)) return;
+      e.target.disabled = true;
+      try {
+        await api(`/cashback/customers/${c.id}/opening`, { method: "POST", body: {
+          amount: amt, date: document.getElementById("coDate").value, notes: document.getElementById("coNotes").value } });
+        closeModal(); toast("Beginning balance saved", "success"); done && done();
       } catch (err) { e.target.disabled = false; }
     });
   });

@@ -51,6 +51,10 @@ model maps cleanly onto Postgres+Prisma if/when you want to migrate.
     **Ending balance**. Excel / PDF / Print. **Balance sheet** per customer: every credit and every order it was used
     on, with running balance (date range, Excel / PDF / Print), and **± Correction** (e.g. balance paid out in cash,
     reason required, in the Audit Log). Nothing is deleted.
+  - **+ Beginning balance** (System Admin and Accounting only — not Manager or Operation Head): the cashback a
+    customer already has (e.g. from before the system), with an *as of* date. **Once per customer** — after it is
+    saved the button is gone and the server refuses a second one; a mistake is fixed with a ± Correction. Shown on the
+    balance sheet as *Beginning balance* and counted in that month's Beginning column; in the Audit Log.
   - **⚙ Settings** (Admin / Manager): on/off, categories (default MRTO, ERTO, Solus), the tiers, which tanks count
     (default **11kg only** — 50kg and Sakto 1.4kg don't count) and the first month counted (default the month the update was installed).
 

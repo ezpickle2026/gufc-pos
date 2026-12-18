@@ -784,7 +784,8 @@ CREATE TABLE IF NOT EXISTS cashback_ledger (
     sale_id INTEGER REFERENCES sales(id),
     notes TEXT,
     created_by INTEGER REFERENCES users(id),
-    created_at TEXT DEFAULT (datetime('now'))
+    created_at TEXT DEFAULT (datetime('now')),
+    opening INTEGER NOT NULL DEFAULT 0  -- 1 = the customer's beginning balance (MANUAL, once per customer)
 );
 
 -- Months whose cashback has been computed and credited.
@@ -1525,6 +1526,11 @@ def migrate_schema():
     conn.execute("CREATE INDEX IF NOT EXISTS idx_cashback_cust ON cashback_ledger(customer_id, entry_date)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_cashback_period ON cashback_ledger(period, type)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_cashback_sale ON cashback_ledger(sale_id)")
+    # 46. Cashback beginning balance: entered once per customer (Accounting /
+    #     System Admin), kept as a MANUAL entry marked opening=1.
+    if not _column_exists(conn, "cashback_ledger", "opening"):
+        conn.execute("ALTER TABLE cashback_ledger ADD COLUMN opening INTEGER NOT NULL DEFAULT 0")
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_cashback_opening ON cashback_ledger(customer_id) WHERE opening=1")
     MIGRATION_KEY = "cashback_module"
     if not conn.execute("SELECT 1 FROM schema_migrations WHERE migration_key=?", (MIGRATION_KEY,)).fetchone():
         for role_name in ("ACCOUNTING", "MANAGER"):
