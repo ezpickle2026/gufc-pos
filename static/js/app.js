@@ -100,6 +100,7 @@ const NAV = [
   { id: "reports", label: "Reports", icon: "\u{1F4CA}", module: "reports" },
   { id: "audit", label: "Audit Log", icon: "\u{1F4DC}", module: "audit" },
   { id: "incident_reports", label: "Incident Reports", icon: "\u{26A0}\uFE0F", module: "incident_reports" },
+  { id: "memos", label: "Memorandum", icon: "\u{1F4DD}", roles: ["ADMIN", "MANAGER", "ACCOUNTING"] },
   { id: "users", label: "Users", icon: "\u{1F464}", roles: ["ADMIN", "MANAGER"] },
   { id: "roles", label: "Manage Roles", icon: "\u{1F511}", roles: ["ADMIN", "MANAGER"] },
   { id: "products", label: "Products", icon: "\u{1F3F7}", roles: ["ADMIN"] },
@@ -241,6 +242,7 @@ function render() {
     client_pin: renderClientPin, client_map: renderClientMap, remittances: renderRemittances,
     delivery_schedule: renderDeliverySchedule,
     expense_funds: renderExpenseFunds, my_expense_fund: renderMyExpenseFund,
+    memos: renderMemos,
   };
   (views[state.view] || renderDashboard)(c);
 }

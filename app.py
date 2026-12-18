@@ -3365,6 +3365,7 @@ def _expand_package(conn, it, lock):
 
 # Child tables first so foreign keys never block a delete.
 RESET_TRANSACTION_TABLES = [
+    "memorandums",
     "expense_attachments", "expenses", "expense_replenishments", "expense_fund_txns",
     "remittance_lines", "remittances", "cheques", "bank_deposits", "cash_transactions",
     "pending_sales", "payments", "receivables", "sale_items",
@@ -10785,6 +10786,191 @@ def cancel_expense_replenishment(rid):
     conn.execute("""UPDATE expense_replenishments SET status='CANCELLED', cancelled_at=datetime('now'), cancelled_by=?,
                     cancel_reason=? WHERE id=?""", (u["id"], reason, rid))
     audit(conn, "CANCEL", "EXPENSE_REPLENISHMENT", rid, f"{r['rep_no']}: {reason}")
+    conn.commit()
+    conn.close()
+    return jsonify(ok=True)
+
+
+# ---------------------------------------------------------------- memorandums
+#
+# Accounting, Manager and Admin (Operation Head too, as for every Admin
+# screen) write printable memos on the company letterhead. Control number:
+# GUFC-YYYY-MM-NNN, all digits, the sequence restarting each month (by the
+# memo date). Memos are never deleted — cancelled with a reason.
+
+MEMO_ROLES = ("ADMIN", "MANAGER", "ACCOUNTING")
+
+
+def _memo_local_today():
+    return (datetime.now(timezone.utc) + timedelta(hours=APP_TZ_OFFSET_HOURS)).date().isoformat()
+
+
+def _memo_clean_date(v):
+    v = (v or "").strip() or _memo_local_today()
+    try:
+        return datetime.strptime(v, "%Y-%m-%d").date().isoformat()
+    except ValueError:
+        return None
+
+
+def _memo_next_no(conn, memo_date):
+    prefix = f"GUFC-{memo_date[:4]}-{memo_date[5:7]}-"
+    seq = 0
+    for r in conn.execute("SELECT memo_no FROM memorandums WHERE memo_no LIKE ?", (prefix + "%",)):
+        tail = r["memo_no"][len(prefix):]
+        if tail.isdigit():
+            seq = max(seq, int(tail))
+    return f"{prefix}{seq + 1:03d}"
+
+
+def _memo_fields(d):
+    f = {k: (d.get(k) or "").strip() for k in ("to_text", "from_text", "cc_text", "subject")}
+    f["body"] = (d.get("body") or "").rstrip()
+    missing = [label for key, label in (("to_text", "To"), ("from_text", "From"), ("subject", "Subject"),
+                                        ("body", "Message")) if not f[key].strip()]
+    return f, missing
+
+
+def _memo_row(conn, mid):
+    r = conn.execute(
+        """SELECT m.*, cu.name created_by_name, uu.name updated_by_name, xu.name cancelled_by_name
+           FROM memorandums m LEFT JOIN users cu ON cu.id=m.created_by
+           LEFT JOIN users uu ON uu.id=m.updated_by LEFT JOIN users xu ON xu.id=m.cancelled_by
+           WHERE m.id=?""", (mid,)).fetchone()
+    return dict(r) if r else None
+
+
+@app.get("/api/memos")
+@roles_required(*MEMO_ROLES)
+def list_memos():
+    q = (request.args.get("q") or "").strip()
+    month = (request.args.get("month") or "").strip()  # YYYY-MM
+    status = (request.args.get("status") or "").strip().upper()
+    sql = """SELECT m.id, m.memo_no, m.memo_date, m.to_text, m.from_text, m.subject, m.status,
+                    m.created_at, cu.name created_by_name
+             FROM memorandums m LEFT JOIN users cu ON cu.id=m.created_by WHERE 1=1"""
+    args = []
+    if month:
+        sql += " AND substr(m.memo_date,1,7)=?"
+        args.append(month)
+    if status in ("ACTIVE", "CANCELLED"):
+        sql += " AND m.status=?"
+        args.append(status)
+    if q:
+        sql += " AND (m.memo_no LIKE ? OR m.subject LIKE ? OR m.to_text LIKE ? OR m.from_text LIKE ? OR m.body LIKE ?)"
+        args += [f"%{q}%"] * 5
+    sql += " ORDER BY m.memo_date DESC, m.memo_no DESC LIMIT 500"
+    conn = get_db()
+    rows = [dict(r) for r in conn.execute(sql, args)]
+    conn.close()
+    return jsonify(rows)
+
+
+@app.get("/api/memos/next-no")
+@roles_required(*MEMO_ROLES)
+def memo_next_no():
+    memo_date = _memo_clean_date(request.args.get("date"))
+    if not memo_date:
+        return jsonify(error="Invalid date"), 400
+    conn = get_db()
+    no = _memo_next_no(conn, memo_date)
+    conn.close()
+    return jsonify(memo_no=no, memo_date=memo_date)
+
+
+@app.get("/api/memos/<int:mid>")
+@roles_required(*MEMO_ROLES)
+def get_memo(mid):
+    conn = get_db()
+    m = _memo_row(conn, mid)
+    conn.close()
+    if not m:
+        return jsonify(error="Memo not found"), 404
+    return jsonify(m)
+
+
+@app.post("/api/memos")
+@roles_required(*MEMO_ROLES)
+def create_memo():
+    d = request.get_json(silent=True) or {}
+    u = session["user"]
+    memo_date = _memo_clean_date(d.get("memo_date"))
+    if not memo_date:
+        return jsonify(error="Invalid date"), 400
+    f, missing = _memo_fields(d)
+    if missing:
+        return jsonify(error="Please fill in: " + ", ".join(missing)), 400
+    conn = get_db()
+    for _ in range(5):  # two people saving at the same moment: take the next number
+        memo_no = _memo_next_no(conn, memo_date)
+        try:
+            cur = conn.execute(
+                """INSERT INTO memorandums (memo_no, memo_date, to_text, from_text, cc_text, subject, body, created_by)
+                   VALUES (?,?,?,?,?,?,?,?)""",
+                (memo_no, memo_date, f["to_text"], f["from_text"], f["cc_text"], f["subject"], f["body"], u["id"]))
+            break
+        except sqlite3.IntegrityError:
+            conn.rollback()
+    else:
+        conn.close()
+        return jsonify(error="Could not assign a control number, please try again"), 409
+    mid = cur.lastrowid
+    audit(conn, "CREATE", "MEMORANDUM", mid, f"{memo_no}: {f['subject']}")
+    conn.commit()
+    m = _memo_row(conn, mid)
+    conn.close()
+    return jsonify(m)
+
+
+@app.put("/api/memos/<int:mid>")
+@roles_required(*MEMO_ROLES)
+def update_memo(mid):
+    """Edit the content. The control number and date stay as issued."""
+    d = request.get_json(silent=True) or {}
+    u = session["user"]
+    conn = get_db()
+    m = _memo_row(conn, mid)
+    if not m:
+        conn.close()
+        return jsonify(error="Memo not found"), 404
+    if m["status"] == "CANCELLED":
+        conn.close()
+        return jsonify(error="A cancelled memo can't be edited"), 400
+    f, missing = _memo_fields(d)
+    if missing:
+        conn.close()
+        return jsonify(error="Please fill in: " + ", ".join(missing)), 400
+    conn.execute(
+        """UPDATE memorandums SET to_text=?, from_text=?, cc_text=?, subject=?, body=?, updated_by=?,
+           updated_at=datetime('now') WHERE id=?""",
+        (f["to_text"], f["from_text"], f["cc_text"], f["subject"], f["body"], u["id"], mid))
+    changed = [k for k in ("to_text", "from_text", "cc_text", "subject", "body") if (m[k] or "") != f[k]]
+    audit(conn, "UPDATE", "MEMORANDUM", mid, f"{m['memo_no']}: {', '.join(changed) or 'no changes'}")
+    conn.commit()
+    m = _memo_row(conn, mid)
+    conn.close()
+    return jsonify(m)
+
+
+@app.post("/api/memos/<int:mid>/cancel")
+@roles_required(*MEMO_ROLES)
+def cancel_memo(mid):
+    d = request.get_json(silent=True) or {}
+    reason = (d.get("reason") or "").strip()
+    if not reason:
+        return jsonify(error="A reason is required"), 400
+    u = session["user"]
+    conn = get_db()
+    m = _memo_row(conn, mid)
+    if not m:
+        conn.close()
+        return jsonify(error="Memo not found"), 404
+    if m["status"] == "CANCELLED":
+        conn.close()
+        return jsonify(error="Already cancelled"), 400
+    conn.execute("""UPDATE memorandums SET status='CANCELLED', cancelled_at=datetime('now'), cancelled_by=?,
+                    cancel_reason=? WHERE id=?""", (u["id"], reason, mid))
+    audit(conn, "CANCEL", "MEMORANDUM", mid, f"{m['memo_no']}: {reason}")
     conn.commit()
     conn.close()
     return jsonify(ok=True)

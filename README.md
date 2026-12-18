@@ -32,6 +32,17 @@ model maps cleanly onto Postgres+Prisma if/when you want to migrate.
 
 ## What's new in this update
 
+- **Memorandum (printable, on the company letterhead).**
+  - New page **Memorandum** under *Reports & Admin* — only **Accounting, Manager and Admin** (Operation Head too, as it
+    has every Admin screen). Other roles don't see it and the server refuses them.
+  - **📝 New Memo**: Date, To, From, CC (optional), Subject and the Message. The **Control No.** is assigned on save:
+    **GUFC-YYYY-MM-001** (all digits, e.g. GUFC-2026-12-001), the number restarting at 001 every month (by the memo date).
+  - **View / Print** prints it on the letterhead (logo, GREAT UNLI FOOD CORP.) with the signatories at the bottom:
+    *Noted by* Brando F. Rivera (General Manager), Rose Marie Santos (DBV - Administrative Head), Rose Domingo
+    (DBV - Accounting Head); *Approved by* Xandrei Luigi Cruz (CEDO).
+  - **Edit** changes the content (the control number and date stay). Nothing is deleted: **Cancel memo** with a reason
+    (prints with a CANCELLED mark). Search by control no. / subject / to / from / message, filter by month and status.
+    Every create, edit and cancel is in the Audit Log.
 - **Expense Fund: funds from Accounting, expenses with receipts, and an automatic Replenishment Summary.**
   - **Expense Funds** (new page under *Customers & Money*; Accounting, Manager, Admin / Operation Head, or any role
     given *Expense Funds* in Manage Roles): **💸 Release Fund** credits a fund (cash advance / revolving fund) to any
