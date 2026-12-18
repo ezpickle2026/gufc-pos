@@ -3365,7 +3365,7 @@ def _expand_package(conn, it, lock):
 
 # Child tables first so foreign keys never block a delete.
 RESET_TRANSACTION_TABLES = [
-    "memorandums",
+    "memorandums", "cashback_ledger", "cashback_periods",
     "expense_attachments", "expenses", "expense_replenishments", "expense_fund_txns",
     "remittance_lines", "remittances", "cheques", "bank_deposits", "cash_transactions",
     "pending_sales", "payments", "receivables", "sale_items",
@@ -3667,6 +3667,16 @@ def _record_sale(conn, u, location_id, d, locked=None, notes=None):
         if not customer:
             raise ValueError("Customer not found")
     resolved_items, subtotal, discount, total = _price_sale_items(conn, items, customer, sale_type, locked)
+    # Monthly cashback (MRTO / ERTO / Solus): taken off as a discount, per
+    # tank, from the balance credited from the customer's earlier months.
+    cashback, cashback_skipped = 0.0, 0.0
+    if customer:
+        cashback = cashback_quote(conn, customer, resolved_items, total)["amount"]
+        if cashback > 0 and d.get("apply_cashback") is False:
+            cashback, cashback_skipped = 0.0, cashback  # cashier chose not to use it on this order
+        if cashback > 0:
+            discount = round(discount + cashback, 2)
+            total = round(total - cashback, 2)
     # 1% expanded withholding tax: the customer pays the gross less
     # (gross / 1.12) x 1%, and hands over a BIR Form 2307 for it.
     withholding_tax = compute_withholding_tax(total) if apply_wht else 0.0
@@ -3702,12 +3712,17 @@ def _record_sale(conn, u, location_id, d, locked=None, notes=None):
 
     cur = conn.execute(
         """INSERT INTO sales (sale_no, location_id, user_id, customer_id, sale_type, subtotal, discount, total, paid, balance,
-                              notes, dr_no, walkin_name, withholding_tax)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                              notes, dr_no, walkin_name, withholding_tax, cashback)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (sale_no, location_id, u["id"], customer_id, sale_type, subtotal, discount, total,
-         paid_total, balance, notes, dr_no, walkin_name, withholding_tax),
+         paid_total, balance, notes, dr_no, walkin_name, withholding_tax, cashback),
     )
     sale_id = cur.lastrowid
+    if cashback > 0:
+        conn.execute("""INSERT INTO cashback_ledger (customer_id, entry_date, period, type, amount, sale_id, notes, created_by)
+                        VALUES (?,?,?,?,?,?,?,?)""",
+                     (customer_id, _cb_local_now().date().isoformat(), _cb_month(), "APPLIED", -cashback, sale_id,
+                      f"Cashback used on {sale_no}", u["id"]))
 
     for (prod, qty, price, line_total, sale_mode, disc_id, disc_name, disc_amount,
          swap_brand, swap_fee, bill_later, srp_price, swap_type, empty_pid, swap_valve, pkg) in resolved_items:
@@ -3764,7 +3779,9 @@ def _record_sale(conn, u, location_id, d, locked=None, notes=None):
              "CURRENT"),
         )
 
-    audit(conn, "CREATE", "SALES", sale_id, f"{sale_no} total={total} wht={withholding_tax} paid={paid_total} balance={balance}")
+    audit(conn, "CREATE", "SALES", sale_id, f"{sale_no} total={total} wht={withholding_tax} paid={paid_total} balance={balance}"
+                                            + (f" cashback={cashback}" if cashback > 0 else "")
+                                            + (f" (cashback {cashback_skipped} available, not used)" if cashback_skipped else ""))
     return sale_id
 
 
@@ -4136,7 +4153,12 @@ def void_sale(sale_id):
             )
     conn.execute("UPDATE sales SET status='VOIDED' WHERE id=?", (sale_id,))
     conn.execute("UPDATE receivables SET status='PAID', balance=0 WHERE sale_id=? ", (sale_id,))
-    audit(conn, "VOID", "SALES", sale_id, f"Voided {sale['sale_no']}")
+    # Cashback used on this sale goes back on the balance; if its month was
+    # already credited, the customer's tanks for that month are recounted.
+    cashback_reverse_sale(conn, sale, sale["cashback"], "Voided")
+    cashback_resync(conn, sale["customer_id"], sale["ts"])
+    audit(conn, "VOID", "SALES", sale_id, f"Voided {sale['sale_no']}"
+          + (f" (cashback {sale['cashback']:,.2f} given back)" if (sale["cashback"] or 0) > 0 else ""))
     conn.commit()
     conn.close()
     return jsonify(ok=True)
@@ -4266,6 +4288,12 @@ def edit_sale(sale_id):
 
         subtotal = round(sum(r["line_total"] for r in resolved), 2)
         discount = round(sum(r["discount_amount"] for r in resolved), 2)
+        # Cashback used on the sale stays (never more than the new total); it
+        # all goes back to the customer if the sale moves to another customer.
+        old_cb = round(sale["cashback"] or 0, 2)
+        cashback = 0.0 if customer_id != sale["customer_id"] else min(old_cb, max(round(subtotal - discount, 2), 0))
+        cashback = round(cashback, 2)
+        discount = round(discount + cashback, 2)
         total = round(subtotal - discount, 2)
         apply_wht = bool(d["withholding_tax"]) if "withholding_tax" in d else (sale["withholding_tax"] or 0) > 0
         wht = compute_withholding_tax(total) if apply_wht else 0.0
@@ -4356,8 +4384,13 @@ def edit_sale(sale_id):
         notes = d["notes"] if "notes" in d else sale["notes"]
         conn.execute(
             """UPDATE sales SET customer_id=?, walkin_name=?, subtotal=?, discount=?, total=?, withholding_tax=?,
-                   paid=?, balance=?, notes=?, edited_at=datetime('now'), edited_by=? WHERE id=?""",
-            (customer_id, walkin_name, subtotal, discount, total, wht, paid, balance, notes, u["id"], sale_id))
+                   paid=?, balance=?, notes=?, edited_at=datetime('now'), edited_by=?, cashback=? WHERE id=?""",
+            (customer_id, walkin_name, subtotal, discount, total, wht, paid, balance, notes, u["id"], cashback, sale_id))
+        if old_cb - cashback > 0.009:
+            cashback_reverse_sale(conn, sale, old_cb - cashback, "Sale adjusted:")
+        cashback_resync(conn, sale["customer_id"], sale["ts"])
+        if customer_id and customer_id != sale["customer_id"]:
+            cashback_resync(conn, customer_id, sale["ts"])
 
         if recv:
             recv_paid = round((recv["paid"] or 0) + pay_delta, 2)
@@ -5185,7 +5218,7 @@ def _sales_report_rows(date_from, date_to):
     conn = get_db()
     sql = """SELECT s.sale_no, s.ts, l.name location_name, u.name cashier, COALESCE(c.name, s.walkin_name) customer,
                     CASE WHEN c.id IS NULL THEN 'Walk-in' ELSE COALESCE(NULLIF(c.category,''), 'Uncategorized') END customer_category,
-                    s.sale_type, s.status, s.total sale_total, s.discount sale_discount,
+                    s.sale_type, s.status, s.total sale_total, s.discount sale_discount, s.cashback sale_cashback,
                     si.product_name || CASE WHEN si.sale_mode='DEPOSIT' THEN ' (deposit)'
                         WHEN si.sale_mode='SWAP' THEN ' (swap: ' || COALESCE(si.swap_brand,'')
                              || CASE WHEN si.swap_valve IS NOT NULL THEN ' ' || si.swap_valve ELSE '' END || ')'
@@ -5218,7 +5251,10 @@ def _sales_report_rows(date_from, date_to):
         leftover = round((lines[0]["sale_discount"] or 0) - sum(l["discount"] or 0 for l in lines), 2)
         if leftover > 0.009 and lines[0]["item"] is not None:
             lines[0]["discount"] = round((lines[0]["discount"] or 0) + leftover, 2)
-            lines[0]["remarks"] = "; ".join(x for x in (lines[0]["remarks"], "Whole-sale discount") if x)
+            cb = round(lines[0]["sale_cashback"] or 0, 2)
+            label = (f"Cashback {cb:,.2f}" if abs(cb - leftover) < 0.009
+                     else f"Cashback {cb:,.2f} + whole-sale discount" if cb > 0 else "Whole-sale discount")
+            lines[0]["remarks"] = "; ".join(x for x in (lines[0]["remarks"], label) if x)
     for d in out:
         d["net_amount"] = round((d["amount"] or 0) - (d["discount"] or 0), 2)
     return out
@@ -10974,6 +11010,660 @@ def cancel_memo(mid):
     conn.commit()
     conn.close()
     return jsonify(ok=True)
+
+
+# ---------------------------------------------------------------- monthly cashback
+# MRTO / ERTO / Solus customers (by default) earn a cashback per tank on the
+# tanks they buy in a month, by tier (default 51-150 = P20/tank, 151-250 =
+# P40/tank, 251 and above = P60/tank). It is credited on the 1st of the next
+# month to the customer's cashback balance, and used up as a discount on each
+# of their next orders: every tank in the order takes off the rate per tank
+# (e.g. P40) until the balance runs out. Unused balance carries over.
+#
+# Ledger (cashback_ledger), + adds to the balance, - uses it:
+#   EARNED      + month's cashback, credited on the 1st of the next month
+#   ADJUSTMENT  +/- recount of a month already credited (a sale voided or
+#                 edited after the month was credited)
+#   APPLIED     - used as a discount on a sale
+#   REVERSAL    + given back when that sale is voided / edited
+#   MANUAL      +/- correction by Accounting (reason required)
+# A month is credited automatically the first time the system is used after
+# it ends (or with "Credit now" on the Cashback page). Voids and edits of a
+# sale in a credited month recount that customer's month right away.
+
+CASHBACK_DEFAULTS = {
+    "enabled": True,
+    "categories": ["MRTO", "ERTO", "SOLUS"],
+    "tiers": [{"min": 51, "max": 150, "rate": 20.0},
+              {"min": 151, "max": 250, "rate": 40.0},
+              {"min": 251, "max": None, "rate": 60.0}],
+    "product_ids": [],      # tanks that count; empty = every cylinder product
+    "start_month": None,    # first month that earns (YYYY-MM); set on first use
+}
+CASHBACK_VIEW_ROLES = ("ADMIN", "MANAGER", "ACCOUNTING")
+
+
+def _cb_local_now():
+    return datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(hours=APP_TZ_OFFSET_HOURS)
+
+
+def _cb_month(dt=None):
+    return (dt or _cb_local_now()).strftime("%Y-%m")
+
+
+def _cb_valid_month(v):
+    try:
+        return datetime.strptime((v or "").strip(), "%Y-%m").strftime("%Y-%m")
+    except ValueError:
+        return None
+
+
+def _cb_next_month(period):
+    y, m = int(period[:4]), int(period[5:7])
+    return f"{y + (m == 12)}-{(m % 12) + 1:02d}"
+
+
+def _cb_prev_month(period):
+    y, m = int(period[:4]), int(period[5:7])
+    return f"{y - (m == 1)}-{((m - 2) % 12) + 1:02d}"
+
+
+def _cb_month_label(period):
+    return datetime.strptime(period, "%Y-%m").strftime("%B %Y")
+
+
+def _cb_tz():
+    return f"'{APP_TZ_OFFSET_HOURS:+g} hours'"
+
+
+def cashback_settings(conn):
+    row = conn.execute("SELECT value FROM app_settings WHERE key='cashback'").fetchone()
+    s = dict(CASHBACK_DEFAULTS)
+    if row:
+        try:
+            s.update(json.loads(row["value"]))
+        except ValueError:
+            pass
+    if not s.get("start_month"):
+        # Counting starts the month the feature is first used.
+        s["start_month"] = _cb_month()
+        conn.execute("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('cashback', ?)", (json.dumps(s),))
+    return s
+
+
+def _cb_eligible(settings, customer):
+    if not customer or not settings.get("enabled"):
+        return False
+    cat = (customer["category"] or "").strip().upper()
+    return cat in {c.strip().upper() for c in settings.get("categories") or []}
+
+
+def _cb_rate_for(settings, tanks):
+    for t in settings.get("tiers") or []:
+        if tanks >= t["min"] and (t.get("max") is None or tanks <= t["max"]):
+            return float(t["rate"])
+    return 0.0
+
+
+def _cb_next_tier(settings, tanks):
+    """(tanks still needed, rate) for the next higher tier, or None."""
+    cur = _cb_rate_for(settings, tanks)
+    for t in sorted(settings.get("tiers") or [], key=lambda x: x["min"]):
+        if t["min"] > tanks and float(t["rate"]) > cur:
+            return t["min"] - tanks, float(t["rate"])
+    return None
+
+
+def _cb_product_filter(settings, alias="p"):
+    ids = [int(i) for i in settings.get("product_ids") or []]
+    if ids:
+        return f"{alias}.id IN ({','.join(str(i) for i in ids)})", []
+    return f"LOWER(COALESCE({alias}.unit,'')) = 'cylinder'", []
+
+
+def _cb_counts_product(conn, settings, product_id):
+    where, params = _cb_product_filter(settings)
+    return bool(conn.execute(f"SELECT 1 FROM products p WHERE p.id=? AND {where}", [product_id] + params).fetchone())
+
+
+def _cb_month_tanks(conn, settings, period, customer_id=None):
+    """{customer_id: tanks} bought in the month (completed, not voided)."""
+    where, params = _cb_product_filter(settings)
+    sql = f"""SELECT s.customer_id, SUM(si.qty) tanks
+              FROM sales s JOIN sale_items si ON si.sale_id=s.id JOIN products p ON p.id=si.product_id
+              WHERE s.status='COMPLETED' AND s.is_opening_balance=0 AND s.is_billing=0
+                AND s.customer_id IS NOT NULL AND {where}
+                AND strftime('%Y-%m', s.ts, {_cb_tz()}) = ?"""
+    params = params + [period]
+    if customer_id:
+        sql += " AND s.customer_id=?"
+        params.append(customer_id)
+    sql += " GROUP BY s.customer_id"
+    return {r["customer_id"]: int(r["tanks"] or 0) for r in conn.execute(sql, params).fetchall()}
+
+
+def cashback_balance(conn, customer_id, as_of=None):
+    sql = "SELECT COALESCE(SUM(amount),0) b FROM cashback_ledger WHERE customer_id=?"
+    params = [customer_id]
+    if as_of:  # entries dated before this date (YYYY-MM-DD)
+        sql += " AND entry_date < ?"
+        params.append(as_of)
+    return round(conn.execute(sql, params).fetchone()["b"], 2)
+
+
+def _cb_apply_rate(conn, settings, customer_id):
+    """Peso off per tank when using the balance: the rate of the latest month
+    credited; the lowest tier's rate if the balance came from a manual entry."""
+    r = conn.execute("""SELECT rate FROM cashback_ledger WHERE customer_id=? AND type='EARNED' AND rate > 0
+                        ORDER BY period DESC, id DESC LIMIT 1""", (customer_id,)).fetchone()
+    if r:
+        return float(r["rate"])
+    rates = [float(t["rate"]) for t in settings.get("tiers") or [] if float(t["rate"]) > 0]
+    return min(rates) if rates else 0.0
+
+
+def _cb_post_customer_month(conn, settings, period, customer_id, tanks, user_id=None):
+    """Make the credited amount for (customer, month) match the tanks bought.
+    Returns the change posted (0 if nothing changed)."""
+    rate = _cb_rate_for(settings, tanks)
+    target = round(tanks * rate, 2)
+    have = conn.execute("""SELECT COALESCE(SUM(amount),0) a, COUNT(*) n FROM cashback_ledger
+                           WHERE customer_id=? AND period=? AND type IN ('EARNED','ADJUSTMENT')""",
+                        (customer_id, period)).fetchone()
+    delta = round(target - (have["a"] or 0), 2)
+    if abs(delta) < 0.005:
+        return 0.0
+    credit_date = f"{_cb_next_month(period)}-01"
+    today = _cb_local_now().date().isoformat()
+    if have["n"] == 0:
+        conn.execute("""INSERT INTO cashback_ledger (customer_id, entry_date, period, type, tanks, rate, amount, notes, created_by)
+                        VALUES (?,?,?,?,?,?,?,?,?)""",
+                     (customer_id, credit_date, period, "EARNED",
+                      tanks, rate, target,
+                      f"{_cb_month_label(period)}: {tanks} tanks x {rate:,.2f}", user_id))
+    else:
+        conn.execute("""INSERT INTO cashback_ledger (customer_id, entry_date, period, type, tanks, rate, amount, notes, created_by)
+                        VALUES (?,?,?,?,?,?,?,?,?)""",
+                     (customer_id, max(today, credit_date), period, "ADJUSTMENT", tanks, rate, delta,
+                      f"Recount of {_cb_month_label(period)}: now {tanks} tanks x {rate:,.2f} = {target:,.2f}", user_id))
+    return delta
+
+
+def cashback_post_month(conn, period, user_id=None):
+    """Credit (or recount) a finished month for every eligible customer."""
+    settings = cashback_settings(conn)
+    tanks = _cb_month_tanks(conn, settings, period)
+    already = {r["customer_id"] for r in conn.execute(
+        "SELECT DISTINCT customer_id FROM cashback_ledger WHERE period=? AND type IN ('EARNED','ADJUSTMENT')", (period,))}
+    custs = conn.execute("SELECT id, category FROM customers").fetchall()
+    changed = 0
+    for c in custs:
+        if c["id"] not in tanks and c["id"] not in already:
+            continue
+        # A customer moved out of MRTO / ERTO / Solus keeps what was already credited.
+        if not _cb_eligible(settings, c) and c["id"] not in already:
+            continue
+        if _cb_post_customer_month(conn, settings, period, c["id"], tanks.get(c["id"], 0), user_id):
+            changed += 1
+    tot = conn.execute("""SELECT COUNT(DISTINCT customer_id) n, COALESCE(SUM(amount),0) a FROM cashback_ledger
+                          WHERE period=? AND type IN ('EARNED','ADJUSTMENT')""", (period,)).fetchone()
+    conn.execute("""INSERT INTO cashback_periods (period, posted_at, posted_by, customers, total)
+                    VALUES (?, datetime('now'), ?, ?, ?)
+                    ON CONFLICT(period) DO UPDATE SET posted_at=excluded.posted_at, posted_by=excluded.posted_by,
+                      customers=excluded.customers, total=excluded.total""",
+                 (period, user_id, tot["n"], round(tot["a"], 2)))
+    return changed
+
+
+def cashback_autopost(conn):
+    """Credit every finished month (from the start month) not yet credited."""
+    settings = cashback_settings(conn)
+    if not settings.get("enabled"):
+        return
+    cur = _cb_month()
+    p = settings["start_month"]
+    posted = {r["period"] for r in conn.execute("SELECT period FROM cashback_periods")}
+    while p < cur:
+        if p not in posted:
+            cashback_post_month(conn, p)
+        p = _cb_next_month(p)
+
+
+def cashback_resync(conn, customer_id, sale_ts):
+    """A sale of a month already credited was voided / edited: recount it."""
+    if not customer_id or not sale_ts:
+        return
+    period = (datetime.strptime(sale_ts[:19], "%Y-%m-%d %H:%M:%S") + timedelta(hours=APP_TZ_OFFSET_HOURS)).strftime("%Y-%m")
+    if period >= _cb_month():
+        return  # month not finished yet: counted when it is credited
+    if not conn.execute("SELECT 1 FROM cashback_periods WHERE period=?", (period,)).fetchone():
+        return
+    settings = cashback_settings(conn)
+    tanks = _cb_month_tanks(conn, settings, period, customer_id).get(customer_id, 0)
+    cust = conn.execute("SELECT id, category FROM customers WHERE id=?", (customer_id,)).fetchone()
+    had = conn.execute("SELECT 1 FROM cashback_ledger WHERE customer_id=? AND period=? AND type IN ('EARNED','ADJUSTMENT')",
+                       (customer_id, period)).fetchone()
+    if _cb_eligible(settings, cust) or had:
+        u = session.get("user") if has_request_context() else None
+        _cb_post_customer_month(conn, settings, period, customer_id, tanks, u["id"] if u else None)
+
+
+def cashback_quote(conn, customer, resolved_items, total):
+    """What this order may take off the customer's cashback balance:
+    tanks in the order x the rate per tank, up to the balance and the total."""
+    out = {"eligible": False, "balance": 0.0, "rate": 0.0, "tanks": 0, "amount": 0.0}
+    if not customer:
+        return out
+    settings = cashback_settings(conn)
+    if not settings.get("enabled"):
+        return out
+    cashback_autopost(conn)
+    bal = cashback_balance(conn, customer["id"])
+    out["balance"] = bal
+    out["eligible"] = _cb_eligible(settings, customer) or bal > 0.009
+    if bal <= 0.009 or not out["eligible"]:
+        return out
+    tanks = sum(int(r[1]) for r in resolved_items if _cb_counts_product(conn, settings, r[0]["id"]))
+    rate = _cb_apply_rate(conn, settings, customer["id"])
+    out.update(tanks=tanks, rate=rate,
+               amount=round(max(0.0, min(bal, tanks * rate, total)), 2))
+    return out
+
+
+def cashback_reverse_sale(conn, sale, amount, why):
+    """Give back cashback used on a sale (void / edit)."""
+    amount = round(amount or 0, 2)
+    if amount <= 0.009 or not sale["customer_id"]:
+        return
+    u = session.get("user") if has_request_context() else None
+    conn.execute("""INSERT INTO cashback_ledger (customer_id, entry_date, period, type, amount, sale_id, notes, created_by)
+                    VALUES (?,?,?,?,?,?,?,?)""",
+                 (sale["customer_id"], _cb_local_now().date().isoformat(), _cb_month(), "REVERSAL", amount, sale["id"],
+                  f"{why} {sale['sale_no']}", u["id"] if u else None))
+
+
+def _cb_can_view(conn, u):
+    return u["role"] in CASHBACK_VIEW_ROLES or is_admin_like(u["role"]) or has_module_access(conn, u["role"], "cashback")
+
+
+@app.get("/api/cashback/settings")
+@login_required
+def get_cashback_settings():
+    conn = get_db()
+    s = cashback_settings(conn)
+    conn.commit()
+    conn.close()
+    return jsonify(s)
+
+
+@app.put("/api/cashback/settings")
+@roles_required("ADMIN", "MANAGER")
+def save_cashback_settings():
+    d = request.get_json(force=True) or {}
+    conn = get_db()
+    old = cashback_settings(conn)
+    s = dict(old)
+    try:
+        if "enabled" in d:
+            s["enabled"] = bool(d["enabled"])
+        if "categories" in d:
+            cats = [str(c).strip() for c in d.get("categories") or [] if str(c).strip()]
+            if not cats:
+                raise ValueError("Choose at least one customer category")
+            s["categories"] = cats
+        if "tiers" in d:
+            tiers = []
+            for n, t in enumerate(d.get("tiers") or [], start=1):
+                lo = int(_num(t.get("min"), f"Tier {n} from"))
+                hi = _num(t.get("max"), f"Tier {n} to", allow_blank=True)
+                hi = int(hi) if hi is not None else None
+                rate = round(_num(t.get("rate"), f"Tier {n} cashback per tank"), 2)
+                if lo < 1 or (hi is not None and hi < lo) or rate < 0:
+                    raise ValueError(f"Tier {n}: check the tank range and the amount")
+                tiers.append({"min": lo, "max": hi, "rate": rate})
+            tiers.sort(key=lambda t: t["min"])
+            for a, b in zip(tiers, tiers[1:]):
+                if a["max"] is None or a["max"] >= b["min"]:
+                    raise ValueError("Tank ranges overlap — each tier must end before the next one starts")
+            if not tiers:
+                raise ValueError("Add at least one tier")
+            s["tiers"] = tiers
+        if "product_ids" in d:
+            s["product_ids"] = [int(i) for i in d.get("product_ids") or []]
+        if "start_month" in d:
+            sm = _cb_valid_month(d.get("start_month"))
+            if not sm:
+                raise ValueError("Start month must be YYYY-MM")
+            s["start_month"] = sm
+    except ValueError as e:
+        conn.close()
+        return jsonify(error=str(e)), 400
+    u = session["user"]
+    conn.execute("""INSERT INTO app_settings (key, value, updated_at, updated_by) VALUES ('cashback', ?, datetime('now'), ?)
+                    ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at,
+                      updated_by=excluded.updated_by""", (json.dumps(s), u["id"]))
+    tier_txt = lambda ts: ", ".join(f"{t['min']}-{t['max'] if t['max'] is not None else 'up'}: {t['rate']:g}" for t in ts)
+    audit(conn, "UPDATE", "CASHBACK", None,
+          f"Cashback settings: {'on' if s['enabled'] else 'off'}; categories {', '.join(s['categories'])}; "
+          f"tiers {tier_txt(s['tiers'])}; start {s['start_month']}; "
+          f"products {', '.join(map(str, s['product_ids'])) or 'all cylinders'} "
+          f"(was: tiers {tier_txt(old['tiers'])}; categories {', '.join(old['categories'])}; start {old['start_month']})")
+    conn.commit()
+    conn.close()
+    return jsonify(s)
+
+
+@app.get("/api/customers/<int:cid>/cashback")
+@login_required
+def customer_cashback(cid):
+    """Balance and this month's progress (the POS and the customer screen)."""
+    conn = get_db()
+    cust = conn.execute("SELECT * FROM customers WHERE id=?", (cid,)).fetchone()
+    if not cust:
+        conn.close()
+        return jsonify(error="Not found"), 404
+    settings = cashback_settings(conn)
+    cashback_autopost(conn)
+    conn.commit()
+    month = _cb_month()
+    tanks = _cb_month_tanks(conn, settings, month, cid).get(cid, 0)
+    nxt = _cb_next_tier(settings, tanks)
+    out = {"eligible": _cb_eligible(settings, cust), "enabled": bool(settings.get("enabled")),
+           "balance": cashback_balance(conn, cid), "apply_rate": _cb_apply_rate(conn, settings, cid),
+           "month": month, "month_tanks": tanks, "month_rate": _cb_rate_for(settings, tanks),
+           "month_earned": round(tanks * _cb_rate_for(settings, tanks), 2),
+           "next_tier": {"tanks_needed": nxt[0], "rate": nxt[1]} if nxt else None}
+    conn.close()
+    return jsonify(out)
+
+
+@app.post("/api/cashback/preview")
+@login_required
+def cashback_preview():
+    """Cashback the POS (or Mark Delivered) will take off this order."""
+    d = request.get_json(force=True) or {}
+    conn = get_db()
+    try:
+        locked = None
+        items = d.get("items") or []
+        sale_type = d.get("sale_type") or "CASH"
+        cid = d.get("customer_id")
+        if d.get("pending_id"):
+            row = conn.execute("SELECT * FROM pending_sales WHERE id=?", (d["pending_id"],)).fetchone()
+            if not row:
+                raise ValueError("Order not found")
+            payload = json.loads(row["payload"])
+            items, locked, cid = payload["items"], payload.get("locked"), payload.get("customer_id")
+        cust = conn.execute("SELECT * FROM customers WHERE id=?", (cid,)).fetchone() if cid else None
+        if not cust or not items:
+            conn.close()
+            return jsonify(eligible=False, balance=0, rate=0, tanks=0, amount=0)
+        resolved, subtotal, discount, total = _price_sale_items(conn, items, cust, sale_type, locked)
+        q = cashback_quote(conn, cust, resolved, total)
+        conn.commit()
+    except (ValueError, KeyError) as e:
+        conn.close()
+        return jsonify(error=str(e)), 400
+    conn.close()
+    return jsonify(q)
+
+
+def _cb_report_args():
+    month = _cb_valid_month(request.args.get("month")) or _cb_month()
+    return month, (request.args.get("category") or "").strip(), (request.args.get("q") or "").strip()
+
+
+def build_cashback_report(conn, month, category="", q=""):
+    """One row per customer for the month: the balance sheet (beginning,
+    credited this month, used, given back, corrections, ending) and the tanks
+    bought this month, their tier and the cashback they earn for next month."""
+    settings = cashback_settings(conn)
+    cashback_autopost(conn)
+    start, end = f"{month}-01", f"{_cb_next_month(month)}-01"
+    tanks = _cb_month_tanks(conn, settings, month)
+    moves = {}
+    for r in conn.execute("""SELECT customer_id, type, SUM(amount) a FROM cashback_ledger
+                             WHERE entry_date >= ? AND entry_date < ? GROUP BY customer_id, type""", (start, end)):
+        moves.setdefault(r["customer_id"], {})[r["type"]] = round(r["a"] or 0, 2)
+    begin = {r["customer_id"]: round(r["b"] or 0, 2) for r in conn.execute(
+        "SELECT customer_id, SUM(amount) b FROM cashback_ledger WHERE entry_date < ? GROUP BY customer_id", (start,))}
+    orders = {r["customer_id"]: r["n"] for r in conn.execute(
+        """SELECT customer_id, COUNT(DISTINCT sale_id) n FROM cashback_ledger
+           WHERE type='APPLIED' AND entry_date >= ? AND entry_date < ? GROUP BY customer_id""", (start, end))}
+    cats = {c.strip().upper() for c in settings["categories"]}
+    rows = []
+    for c in conn.execute("SELECT id, account_no, name, business_name, category FROM customers ORDER BY name").fetchall():
+        cid = c["id"]
+        mv = moves.get(cid, {})
+        t = tanks.get(cid, 0)
+        eligible = (c["category"] or "").strip().upper() in cats
+        if not (eligible or begin.get(cid) or mv):
+            continue
+        if category and (c["category"] or "").strip().upper() != category.upper():
+            continue
+        if q and q.lower() not in " ".join(str(c[k] or "") for k in ("account_no", "name", "business_name")).lower():
+            continue
+        b = begin.get(cid, 0.0)
+        credited = round(mv.get("EARNED", 0) + mv.get("ADJUSTMENT", 0), 2)
+        used = round(-mv.get("APPLIED", 0), 2)
+        returned = mv.get("REVERSAL", 0.0)
+        manual = mv.get("MANUAL", 0.0)
+        ending = round(b + credited - used + returned + manual, 2)
+        rate = _cb_rate_for(settings, t) if eligible else 0.0
+        if not (t or b or mv):
+            continue  # nothing this month and no balance
+        nxt = _cb_next_tier(settings, t) if eligible else None
+        rows.append({"customer_id": cid, "account_no": c["account_no"], "name": c["name"],
+                     "business_name": c["business_name"], "category": c["category"], "eligible": eligible,
+                     "beginning": b, "credited": credited, "used": used, "orders_used": orders.get(cid, 0),
+                     "returned": returned, "manual": manual, "ending": ending,
+                     "tanks": t, "rate": rate, "earned": round(t * rate, 2),
+                     "to_next_tier": nxt[0] if nxt else None, "next_rate": nxt[1] if nxt else None})
+    keys = ("beginning", "credited", "used", "returned", "manual", "ending", "tanks", "earned")
+    totals = {k: round(sum(r[k] for r in rows), 2) for k in keys}
+    totals["tanks"] = int(totals["tanks"])
+    totals["qualified"] = sum(1 for r in rows if r["earned"] > 0)
+    period = conn.execute("SELECT p.*, u.name posted_by_name FROM cashback_periods p LEFT JOIN users u ON u.id=p.posted_by "
+                          "WHERE period=?", (month,)).fetchone()
+    return {"month": month, "month_label": _cb_month_label(month), "next_month_label": _cb_month_label(_cb_next_month(month)),
+            "is_current": month == _cb_month(), "is_future": month > _cb_month(),
+            "credited": dict(period) if period else None, "settings": settings, "rows": rows, "totals": totals}
+
+
+@app.get("/api/cashback/report")
+@roles_or_module_required(*CASHBACK_VIEW_ROLES, module="cashback")
+def cashback_report():
+    conn = get_db()
+    data = build_cashback_report(conn, *_cb_report_args())
+    conn.commit()
+    conn.close()
+    return jsonify(data)
+
+
+@app.get("/api/cashback/report/export")
+@roles_or_module_required(*CASHBACK_VIEW_ROLES, module="cashback")
+def cashback_report_export():
+    fmt = request.args.get("format", "xlsx")
+    conn = get_db()
+    data = build_cashback_report(conn, *_cb_report_args())
+    conn.commit()
+    conn.close()
+    m, nm = data["month_label"], data["next_month_label"]
+    bal_h = ["Account #", "Customer", "Category", f"Beginning ({m})", "Credited", "Used on orders", "# Orders",
+             "Given back (void/edit)", "Corrections", "Ending balance"]
+    bal_rows = [(r["account_no"], r["name"], r["category"], r["beginning"], r["credited"], r["used"], r["orders_used"],
+                 r["returned"], r["manual"], r["ending"]) for r in data["rows"]]
+    t = data["totals"]
+    bal_rows.append(("TOTAL", "", "", t["beginning"], t["credited"], t["used"], "", t["returned"], t["manual"], t["ending"]))
+    earn_h = ["Account #", "Customer", "Category", f"Tanks bought ({m})", "Cashback / tank", f"Cashback for {nm}",
+              "Tanks to next tier"]
+    earn_rows = [(r["account_no"], r["name"], r["category"], r["tanks"], r["rate"], r["earned"],
+                  r["to_next_tier"] if r["to_next_tier"] is not None else "") for r in data["rows"] if r["eligible"]]
+    earn_rows.append(("TOTAL", "", "", t["tanks"], "", t["earned"], ""))
+    tiers = "; ".join(f"{x['min']}-{x['max'] if x['max'] is not None else 'above'} tanks: P{x['rate']:,.2f}/tank"
+                      for x in data["settings"]["tiers"])
+    tables = [(f"Cashback Balance {m}", bal_h, bal_rows), (f"Cashback Earned {m}", earn_h, earn_rows)]
+    stamp = datetime.now().strftime("%Y%m%d-%H%M")
+    if fmt == "pdf":
+        return sections_pdf_response("Cashback Report", f"{m} · Categories: {', '.join(data['settings']['categories'])}",
+                                     tables, f"cashback-{data['month']}-{stamp}.pdf",
+                                     notes=[f"Tiers: {tiers}. Cashback earned in {m} is credited on the 1st of {nm} "
+                                            "and used as a discount on the customer's orders (per tank) until used up."])
+    return sections_xlsx_response(tables, f"cashback-{data['month']}-{stamp}.xlsx", title=f"Cashback Report - {m}")
+
+
+def build_cashback_statement(conn, cid, date_from=None, date_to=None):
+    cashback_autopost(conn)
+    cust = conn.execute("SELECT * FROM customers WHERE id=?", (cid,)).fetchone()
+    if not cust:
+        return None
+    settings = cashback_settings(conn)
+    beginning = cashback_balance(conn, cid, date_from) if date_from else 0.0
+    sql = """SELECT l.*, s.sale_no, s.total sale_total, s.status sale_status, u.name created_by_name
+             FROM cashback_ledger l LEFT JOIN sales s ON s.id=l.sale_id LEFT JOIN users u ON u.id=l.created_by
+             WHERE l.customer_id=?"""
+    params = [cid]
+    if date_from:
+        sql += " AND l.entry_date >= ?"; params.append(date_from)
+    if date_to:
+        sql += " AND l.entry_date <= ?"; params.append(date_to)
+    sql += " ORDER BY l.entry_date, l.id"
+    bal = beginning
+    entries = []
+    for r in conn.execute(sql, params).fetchall():
+        bal = round(bal + r["amount"], 2)
+        e = dict(r)
+        e["balance"] = bal
+        e["created_at"] = _local_ts(r["created_at"])
+        entries.append(e)
+    month = _cb_month()
+    tanks = _cb_month_tanks(conn, settings, month, cid).get(cid, 0)
+    hist = []
+    for r in conn.execute("""SELECT period, SUM(amount) a,
+                                    (SELECT tanks FROM cashback_ledger x WHERE x.customer_id=l.customer_id AND x.period=l.period
+                                       AND x.type IN ('EARNED','ADJUSTMENT') ORDER BY x.id DESC LIMIT 1) tanks,
+                                    (SELECT rate FROM cashback_ledger x WHERE x.customer_id=l.customer_id AND x.period=l.period
+                                       AND x.type IN ('EARNED','ADJUSTMENT') ORDER BY x.id DESC LIMIT 1) rate
+                             FROM cashback_ledger l WHERE customer_id=? AND type IN ('EARNED','ADJUSTMENT')
+                             GROUP BY period ORDER BY period DESC LIMIT 12""", (cid,)):
+        hist.append({"period": r["period"], "label": _cb_month_label(r["period"]), "tanks": r["tanks"],
+                     "rate": r["rate"], "amount": round(r["a"] or 0, 2)})
+    nxt = _cb_next_tier(settings, tanks)
+    return {"customer": {k: cust[k] for k in ("id", "account_no", "name", "business_name", "category", "address")},
+            "eligible": _cb_eligible(settings, cust), "beginning": beginning, "entries": entries,
+            "ending": bal, "balance_now": cashback_balance(conn, cid), "apply_rate": _cb_apply_rate(conn, settings, cid),
+            "month": month, "month_label": _cb_month_label(month), "month_tanks": tanks,
+            "month_rate": _cb_rate_for(settings, tanks), "month_earned": round(tanks * _cb_rate_for(settings, tanks), 2),
+            "next_tier": {"tanks_needed": nxt[0], "rate": nxt[1]} if nxt else None, "history": hist,
+            "date_from": date_from, "date_to": date_to}
+
+
+@app.get("/api/cashback/customers/<int:cid>")
+@roles_or_module_required(*CASHBACK_VIEW_ROLES, module="cashback")
+def cashback_statement(cid):
+    conn = get_db()
+    data = build_cashback_statement(conn, cid, request.args.get("from") or None, request.args.get("to") or None)
+    conn.commit()
+    conn.close()
+    if not data:
+        return jsonify(error="Not found"), 404
+    return jsonify(data)
+
+
+CB_TYPE_LABEL = {"EARNED": "Cashback credited", "ADJUSTMENT": "Recount", "APPLIED": "Used on order",
+                 "REVERSAL": "Given back", "MANUAL": "Correction"}
+
+
+@app.get("/api/cashback/customers/<int:cid>/export")
+@roles_or_module_required(*CASHBACK_VIEW_ROLES, module="cashback")
+def cashback_statement_export(cid):
+    fmt = request.args.get("format", "xlsx")
+    conn = get_db()
+    data = build_cashback_statement(conn, cid, request.args.get("from") or None, request.args.get("to") or None)
+    conn.commit()
+    conn.close()
+    if not data:
+        return jsonify(error="Not found"), 404
+    c = data["customer"]
+    h = ["Date", "Type", "Month", "Sale #", "Details", "Credit", "Used", "Balance"]
+    rows = [("", "Beginning balance", "", "", "", "", "", data["beginning"])]
+    for e in data["entries"]:
+        rows.append((e["entry_date"], CB_TYPE_LABEL.get(e["type"], e["type"]), e["period"], e["sale_no"] or "",
+                     e["notes"] or "", e["amount"] if e["amount"] > 0 else "", -e["amount"] if e["amount"] < 0 else "",
+                     e["balance"]))
+    rows.append(("TOTAL", "Ending balance", "", "", "", "", "", data["ending"]))
+    rng = f"{data['date_from'] or 'start'} to {data['date_to'] or 'today'}"
+    sub = f"{c['name']} ({c['account_no']}) · {c['category']} · {rng}"
+    stamp = datetime.now().strftime("%Y%m%d-%H%M")
+    tables = [("Cashback Statement", h, rows)]
+    if fmt == "pdf":
+        return sections_pdf_response("Cashback Statement", sub, tables, f"cashback-{c['account_no']}-{stamp}.pdf")
+    return sections_xlsx_response(tables, f"cashback-{c['account_no']}-{stamp}.xlsx", title=f"Cashback Statement - {sub}")
+
+
+@app.post("/api/cashback/customers/<int:cid>/manual")
+@roles_or_module_required("ADMIN", "MANAGER", "ACCOUNTING", module="cashback")
+def cashback_manual_entry(cid):
+    """Correction by Accounting: add to or take from the balance (e.g. the
+    balance paid out in cash, or a missed / wrong credit). Reason required."""
+    d = request.get_json(force=True) or {}
+    u = session["user"]
+    conn = get_db()
+    try:
+        cust = conn.execute("SELECT * FROM customers WHERE id=?", (cid,)).fetchone()
+        if not cust:
+            raise LookupError("Not found")
+        amount = round(_num(d.get("amount"), "Amount"), 2)
+        if abs(amount) < 0.01:
+            raise ValueError("Amount cannot be zero")
+        reason = (d.get("reason") or "").strip()[:300]
+        if not reason:
+            raise ValueError("Type the reason")
+        bal = cashback_balance(conn, cid)
+        if amount < 0 and bal + amount < -0.009:
+            raise ValueError(f"The balance is only {bal:,.2f}")
+        day = _memo_clean_date(d.get("date"))
+        if not day:
+            raise ValueError("Date must be YYYY-MM-DD")
+        conn.execute("""INSERT INTO cashback_ledger (customer_id, entry_date, period, type, amount, notes, created_by)
+                        VALUES (?,?,?,?,?,?,?)""", (cid, day, day[:7], "MANUAL", amount, reason, u["id"]))
+        audit(conn, "MANUAL", "CASHBACK", cid,
+              f"{cust['name']} ({cust['account_no']}): cashback {'+' if amount > 0 else ''}{amount:,.2f} on {day} "
+              f"(balance {bal:,.2f} -> {bal + amount:,.2f}). Reason: {reason}")
+        conn.commit()
+    except LookupError as e:
+        conn.close()
+        return jsonify(error=str(e)), 404
+    except ValueError as e:
+        conn.close()
+        return jsonify(error=str(e)), 400
+    conn.close()
+    return jsonify(ok=True)
+
+
+@app.post("/api/cashback/periods/<period>/post")
+@roles_or_module_required("ADMIN", "MANAGER", "ACCOUNTING", module="cashback")
+def cashback_post_period(period):
+    """Credit (or recount) a finished month now."""
+    period = _cb_valid_month(period)
+    if not period:
+        return jsonify(error="Month must be YYYY-MM"), 400
+    if period >= _cb_month():
+        return jsonify(error="The month is not over yet — it is credited on the 1st of the next month"), 400
+    u = session["user"]
+    conn = get_db()
+    settings = cashback_settings(conn)
+    if period < settings["start_month"]:
+        conn.close()
+        return jsonify(error=f"Cashback starts {_cb_month_label(settings['start_month'])} (Settings)"), 400
+    changed = cashback_post_month(conn, period, u["id"])
+    p = conn.execute("SELECT * FROM cashback_periods WHERE period=?", (period,)).fetchone()
+    audit(conn, "POST", "CASHBACK", period,
+          f"Cashback for {_cb_month_label(period)} credited / recounted: {changed} customer(s) changed; "
+          f"{p['customers']} customer(s), total {p['total']:,.2f}")
+    conn.commit()
+    conn.close()
+    return jsonify(ok=True, changed=changed)
 
 
 # ---------------------------------------------------------------- static frontend

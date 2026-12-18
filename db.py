@@ -766,6 +766,42 @@ CREATE TABLE IF NOT EXISTS memorandums (
     cancelled_by INTEGER REFERENCES users(id),
     cancel_reason TEXT
 );
+
+-- Monthly cashback (MRTO / ERTO / Solus by default). Tanks bought in a month
+-- earn a cashback per tank by tier; it is credited on the 1st of the next
+-- month and used up as a discount on that customer's next orders.
+-- amount: + credit (EARNED, ADJUSTMENT, REVERSAL, MANUAL+) / - used (APPLIED, MANUAL-).
+-- period: EARNED/ADJUSTMENT = the month the tanks were bought; others = month of the entry.
+CREATE TABLE IF NOT EXISTS cashback_ledger (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    customer_id INTEGER NOT NULL REFERENCES customers(id),
+    entry_date TEXT NOT NULL,
+    period TEXT NOT NULL,
+    type TEXT NOT NULL CHECK(type IN ('EARNED','ADJUSTMENT','APPLIED','REVERSAL','MANUAL')),
+    tanks INTEGER,
+    rate REAL,
+    amount REAL NOT NULL,
+    sale_id INTEGER REFERENCES sales(id),
+    notes TEXT,
+    created_by INTEGER REFERENCES users(id),
+    created_at TEXT DEFAULT (datetime('now'))
+);
+
+-- Months whose cashback has been computed and credited.
+CREATE TABLE IF NOT EXISTS cashback_periods (
+    period TEXT PRIMARY KEY,
+    posted_at TEXT DEFAULT (datetime('now')),
+    posted_by INTEGER REFERENCES users(id),
+    customers INTEGER NOT NULL DEFAULT 0,
+    total REAL NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS app_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT DEFAULT (datetime('now')),
+    updated_by INTEGER REFERENCES users(id)
+);
 """
 
 
@@ -796,7 +832,7 @@ MODULE_KEYS = [
     "eod_report", "receivables_summary", "customer_growth",
     "stock_import", "sales_targets", "driver_deliveries", "delivery_assign",
     "client_pin", "client_map", "remittances", "delivery_schedule",
-    "expense_funds", "expense_sub_release",
+    "expense_funds", "expense_sub_release", "cashback",
 ]
 
 # Roles with Admin-level access. OPERATION_HEAD can do everything Admin can
@@ -812,12 +848,12 @@ DEFAULT_ROLE_PERMISSIONS = {
         "employees", "staff_schedule", "kpi", "reports", "audit",
         "booked_orders", "incident_reports", "commercial_deliveries", "eod_report",
         "customer_growth", "sales_targets", "remittances", "delivery_schedule",
-        "expense_funds",
+        "expense_funds", "cashback",
     ],
     "ACCOUNTING": [
         "dashboard", "sales", "customers", "receivables", "reports", "eod_report",
         "receivables_summary", "customer_growth", "commercial_deliveries", "remittances",
-        "expense_funds",
+        "expense_funds", "cashback",
     ],
     "ATTENDANT": [
         "dashboard", "pos", "sales", "customers", "receivables", "inventory",
@@ -1478,6 +1514,23 @@ def migrate_schema():
     if not conn.execute("SELECT 1 FROM schema_migrations WHERE migration_key=?", (MIGRATION_KEY,)).fetchone():
         if conn.execute("SELECT 1 FROM roles WHERE name='SUPERVISOR'").fetchone():
             conn.execute("INSERT OR IGNORE INTO role_permissions (role_name, module_key) VALUES ('SUPERVISOR', 'expense_sub_release')")
+        conn.execute("INSERT INTO schema_migrations (migration_key) VALUES (?)", (MIGRATION_KEY,))
+    conn.commit()
+
+    # 45. Monthly cashback: the cashback used on a sale (also included in
+    #     sales.discount, so totals and reports stay as they are), and the
+    #     Cashback page given by default to Accounting and Manager. Runs once.
+    if not _column_exists(conn, "sales", "cashback"):
+        conn.execute("ALTER TABLE sales ADD COLUMN cashback REAL NOT NULL DEFAULT 0")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_cashback_cust ON cashback_ledger(customer_id, entry_date)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_cashback_period ON cashback_ledger(period, type)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_cashback_sale ON cashback_ledger(sale_id)")
+    MIGRATION_KEY = "cashback_module"
+    if not conn.execute("SELECT 1 FROM schema_migrations WHERE migration_key=?", (MIGRATION_KEY,)).fetchone():
+        for role_name in ("ACCOUNTING", "MANAGER"):
+            if conn.execute("SELECT 1 FROM roles WHERE name=?", (role_name,)).fetchone():
+                conn.execute("INSERT OR IGNORE INTO role_permissions (role_name, module_key) VALUES (?, 'cashback')",
+                             (role_name,))
         conn.execute("INSERT INTO schema_migrations (migration_key) VALUES (?)", (MIGRATION_KEY,))
     conn.commit()
 
