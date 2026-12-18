@@ -161,10 +161,17 @@ async function expAccountView(box, userId, opts = {}) {
   const mine = d.employee.id === state.user.id;
   const reload = () => expAccountView(box, userId, opts);
   const st = d.statement;
-  const unconf = d.txns.filter(t => t.txn_type === "RELEASE" && t.status === "POSTED" && !t.acknowledged_at);
+  const eid = d.employee.id;
+  // An entry is "outgoing" when this person gave part of their own fund to
+  // someone else (or got it back from them).
+  const outgoing = t => t.source_user_id === eid && t.user_id !== eid;
+  const unconf = d.txns.filter(t => t.user_id === eid && t.txn_type === "RELEASE" && t.status === "POSTED" && !t.acknowledged_at);
   const pendingExp = d.expenses.filter(e => e.status === "PENDING");
+  const ro = !!opts.readonly;
+  const canCancelTxn = t => t.status === "POSTED" && (opts.finance ||
+    (mine && outgoing(t) && !(t.txn_type === "RELEASE" && t.acknowledged_at)));
   box.innerHTML = `
-    ${opts.back ? `<button class="btn small" id="exBack" style="margin-bottom:10px">\u2190 Back to all employees</button>` : ""}
+    ${opts.back ? `<button class="btn small" id="exBack" style="margin-bottom:10px">\u2190 ${esc(opts.backLabel || "Back to all employees")}</button>` : ""}
     <div class="card" style="margin-bottom:12px;display:flex;gap:10px;align-items:center;flex-wrap:wrap">
       <div style="flex:1;min-width:200px"><div style="font-size:12px;color:var(--muted)">EXPENSE FUND OF</div>
         <div style="font-size:18px;font-weight:700">${esc(d.employee.name)}</div>
@@ -176,11 +183,13 @@ async function expAccountView(box, userId, opts = {}) {
     ${unconf.length && mine ? `<div class="card" style="margin-bottom:12px;border-color:var(--warn)">
       <b>Please confirm the fund you received:</b>
       ${unconf.map(t => `<div style="display:flex;gap:8px;align-items:center;margin-top:6px;flex-wrap:wrap">
-        <span>${esc(t.txn_date)} · <b>${money(t.amount)}</b> · ${esc(t.method || "")} · ${esc(t.purpose || "")} <span style="color:var(--muted)">(${esc(t.txn_no)})</span></span>
+        <span>${esc(t.txn_date)} · <b>${money(t.amount)}</b> from <b>${esc(t.source_name || "Accounting")}</b> · ${esc(t.method || "")} · ${esc(t.purpose || "")} <span style="color:var(--muted)">(${esc(t.txn_no)})</span></span>
         <button class="btn small green exAck" data-id="${t.id}">\u2714 Received</button></div>`).join("")}</div>` : ""}
     <div class="card" style="margin-bottom:12px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+      ${ro ? `<span style="color:var(--muted);font-size:13px">View only — you released part of your fund to this employee.</span>` : `
       <button class="btn green" id="exAdd">+ Add Expense</button>
-      <button class="btn blue" id="exSubmit" ${pendingExp.length ? "" : "disabled"}>\u{1F4E4} Submit for Replenishment${pendingExp.length ? ` (${pendingExp.length} · ${money(d.pending_amount)})` : ""}</button>
+      <button class="btn blue" id="exSubmit" ${pendingExp.length ? "" : "disabled"}>\u{1F4E4} Submit for Replenishment${pendingExp.length ? ` (${pendingExp.length} · ${money(d.pending_amount)})` : ""}</button>`}
+      ${d.can_sub_release ? `<button class="btn" id="exGive">\u{1F91D} Release to Employee</button>` : ""}
       ${opts.finance ? `<button class="btn" id="exRelease">\u{1F4B8} Release Fund</button><button class="btn" id="exReturn">\u21A9 Record Cash Returned</button>` : ""}
       <span style="flex:1"></span>
       <div class="field" style="margin:0"><label>From</label><input type="date" id="exFrom" value="${p.from}"></div>
@@ -191,11 +200,21 @@ async function expAccountView(box, userId, opts = {}) {
     <div class="grid grid-4" style="margin-bottom:12px">
       <div class="card stat-card"><div class="label">Beginning balance</div><div class="value">${money(st.beginning_balance)}</div></div>
       <div class="card stat-card green"><div class="label">Funds received</div><div class="value">${money(st.funds_received)}</div>
-        ${st.cash_returned ? `<div style="font-size:12px;color:var(--muted)">less returned ${money(st.cash_returned)}</div>` : ""}</div>
+        ${st.cash_returned ? `<div style="font-size:12px;color:var(--muted)">less returned ${money(st.cash_returned)}</div>` : ""}
+        ${st.given_out || st.given_back ? `<div style="font-size:12px;color:var(--muted)">less released to employees ${money(st.given_out - st.given_back)}</div>` : ""}</div>
       <div class="card stat-card danger"><div class="label">Total expenses</div><div class="value">${money(st.total_expense)}</div></div>
       <div class="card stat-card"><div class="label">Ending balance</div><div class="value">${expBal(st.ending_balance)}</div>
         <div style="font-size:12px;color:var(--muted)">${p.from || p.to ? `${esc(p.from || "start")} to ${esc(p.to || "today")}` : "all time"}</div></div>
     </div>
+    ${d.given_to && d.given_to.length ? `<div class="card" style="margin-bottom:12px"><h3 style="margin-top:0">Released to employees</h3>
+      <p style="color:var(--muted);font-size:12.5px;margin:0 0 6px">Part of ${mine ? "your" : "this"} fund given to other employees. They record their own
+        expenses with receipts; their balance is the cash they still hold.</p>
+      <div class="table-wrap"><table><thead><tr><th>Employee</th><th>Released</th><th>Returned</th><th>Their balance</th><th>Not yet liquidated</th>${mine || opts.finance ? "<th></th>" : ""}</tr></thead><tbody>
+      ${d.given_to.map(g => `<tr><td><b>${esc(g.name)}</b><br><span style="font-size:11.5px;color:var(--muted)">${esc(g.role)}</span></td>
+        <td>${money(g.given)}</td><td>${money(g.given_back)}</td><td><b>${expBal(g.balance)}</b></td><td>${money(g.pending)}</td>
+        ${mine || opts.finance ? `<td style="white-space:nowrap"><button class="btn small exOpenSub" data-id="${g.user_id}">View</button>
+          ${mine && d.can_sub_release ? `<button class="btn small exTakeBack" data-id="${g.user_id}" data-name="${esc(g.name)}" data-bal="${g.balance}">\u21A9 Cash returned to me</button>` : ""}</td>` : ""}</tr>`).join("")}
+      </tbody></table></div></div>` : ""}
     <div class="card" style="margin-bottom:12px"><h3 style="margin-top:0">Expenses</h3>
       <div class="table-wrap"><table><thead><tr><th>Date</th><th>Expense #</th><th>Category</th><th>Description</th>
         <th>OR #</th><th>Amount</th><th>Receipt</th><th>Status</th><th></th></tr></thead><tbody>
@@ -211,18 +230,21 @@ async function expAccountView(box, userId, opts = {}) {
         : `<tr><td colspan="9" style="color:var(--muted)">No expenses yet.</td></tr>`}
       </tbody></table></div></div>
     <div class="grid grid-2">
-      <div class="card" style="min-width:0"><h3 style="margin-top:0">Funds received / returned</h3>
+      <div class="card" style="min-width:0"><h3 style="margin-top:0">Funds received / ${d.given_to && d.given_to.length ? "released / " : ""}returned</h3>
         <div class="table-wrap"><table><thead><tr><th>Date</th><th>Ref #</th><th>Type</th><th>Amount</th><th>Details</th><th></th></tr></thead><tbody>
         ${d.txns.length ? d.txns.map(t => `<tr style="${t.status === "CANCELLED" ? "opacity:.55" : ""}">
           <td>${esc(t.txn_date)}</td><td>${esc(t.txn_no)}</td>
-          <td>${t.txn_type === "RELEASE" ? `<span class="badge green">Received</span>` : `<span class="badge gray">Returned</span>`}
+          <td>${outgoing(t)
+              ? (t.txn_type === "RELEASE" ? `<span class="badge warn">Released to</span><br><b>${esc(t.employee_name)}</b>` : `<span class="badge blue">Returned by</span><br><b>${esc(t.employee_name)}</b>`)
+              : (t.txn_type === "RELEASE" ? `<span class="badge green">Received</span>${t.source_name ? `<br><span style="font-size:11.5px">from ${esc(t.source_name)}</span>` : ""}`
+                : `<span class="badge gray">Returned</span>${t.source_name ? `<br><span style="font-size:11.5px">to ${esc(t.source_name)}</span>` : ""}`)}
             ${t.status === "CANCELLED" ? `<br><span class="badge gray">Cancelled</span>` : ""}</td>
           <td><b>${money(t.amount)}</b></td>
           <td style="font-size:12.5px">${esc(t.purpose || "")} · ${esc(t.method || "")}${t.reference ? " · " + esc(t.reference) : ""}
             <br><span style="color:var(--muted)">by ${esc(t.recorded_by_name || "")}</span>
             ${t.txn_type === "RELEASE" && t.status === "POSTED" ? (t.acknowledged_at ? `<br><span class="badge green">\u2714 confirmed ${esc(t.acknowledged_at.slice(0, 10))}</span>` : `<br><span class="badge warn">not yet confirmed</span>`) : ""}
             ${t.cancel_reason ? `<br><span style="color:var(--muted)">${esc(t.cancel_reason)}</span>` : ""}</td>
-          <td>${opts.finance && t.status === "POSTED" ? `<button class="btn small danger exTxnCancel" data-id="${t.id}">Cancel</button>` : ""}</td></tr>`).join("")
+          <td>${canCancelTxn(t) ? `<button class="btn small danger exTxnCancel" data-id="${t.id}">Cancel</button>` : ""}</td></tr>`).join("")
           : `<tr><td colspan="6" style="color:var(--muted)">No funds yet.</td></tr>`}
         </tbody></table></div></div>
       <div class="card" style="min-width:0"><h3 style="margin-top:0">Replenishment requests</h3>
@@ -239,8 +261,16 @@ async function expAccountView(box, userId, opts = {}) {
 
   const uid = opts.finance ? d.employee.id : null;
   if (opts.back) box.querySelector("#exBack").addEventListener("click", opts.back);
-  box.querySelector("#exAdd").addEventListener("click", () => openExpenseForm(uid, mine ? "" : d.employee.name, reload));
-  box.querySelector("#exSubmit").addEventListener("click", () => expSubmitPrompt(d, uid, reload));
+  if (!ro) {
+    box.querySelector("#exAdd").addEventListener("click", () => openExpenseForm(uid, mine ? "" : d.employee.name, reload));
+    box.querySelector("#exSubmit").addEventListener("click", () => expSubmitPrompt(d, uid, reload));
+  }
+  if (d.can_sub_release) box.querySelector("#exGive").addEventListener("click", () => openSubReleaseForm("RELEASE", null, d.balance, reload));
+  box.querySelectorAll(".exTakeBack").forEach(b => b.addEventListener("click", () =>
+    openSubReleaseForm("RETURN", { id: Number(b.dataset.id), name: b.dataset.name }, Number(b.dataset.bal), reload)));
+  box.querySelectorAll(".exOpenSub").forEach(b => b.addEventListener("click", () =>
+    expAccountView(box, b.dataset.id, { finance: opts.finance, readonly: !opts.finance,
+      back: reload, backLabel: `Back to ${d.employee.name}` })));
   box.querySelector("#exRun").addEventListener("click", () => {
     p.from = box.querySelector("#exFrom").value; p.to = box.querySelector("#exTo").value; reload();
   });
@@ -321,6 +351,45 @@ async function openFundTxnForm(type, employee, done) {
   });
 }
 
+// ------------------------------------------------------------------ release from own fund (e.g. Supervisor)
+async function openSubReleaseForm(type, employee, available, done) {
+  const o = await expOptions();
+  const today = expToday();
+  const isRel = type === "RELEASE";
+  openModal(isRel ? "Release from My Fund to an Employee" : `Cash Returned to Me — ${esc(employee.name)}`, `
+    <p style="margin-top:0;font-size:13px">${isRel
+      ? `This comes out of <b>your</b> fund. You can release up to your balance on hand: <b>${money(available)}</b>.
+         The employee confirms receipt and records their own expenses with receipts.`
+      : `${esc(employee.name)} holds <b>${money(available)}</b>. The cash they give back goes back to your fund.`}</p>
+    <div class="grid grid-2">
+      ${isRel ? `<div class="field" style="grid-column:1/-1"><label>Employee</label>
+        <select id="srUser"><option value="">— choose —</option>${o.employees.filter(u => u.id !== state.user.id).map(u =>
+          `<option value="${u.id}">${esc(u.name)} (${esc(u.role)}${u.location_name ? " · " + esc(u.location_name) : ""})</option>`).join("")}</select></div>` : ""}
+      <div class="field"><label>Date</label><input type="date" id="srDate" value="${today}" max="${today}"></div>
+      <div class="field"><label>Amount</label><input type="number" id="srAmt" step="0.01" min="0" max="${Math.max(available, 0)}" inputmode="decimal"></div>
+      <div class="field"><label>${isRel ? "Given through" : "Returned through"}</label><select id="srMethod">${o.methods.map(m => `<option>${esc(m)}</option>`).join("")}</select></div>
+      <div class="field"><label>Reference <span style="font-weight:400;color:var(--muted)">(optional)</span></label><input id="srRef"></div>
+    </div>
+    <div class="field"><label>${isRel ? "Purpose" : "Notes"}</label><input id="srPurpose" placeholder="${isRel ? "e.g. Fuel and toll for delivery — Truck 3" : "e.g. Unused fund"}"></div>
+    <div class="modal-actions"><button class="btn" onclick="closeModal()">Cancel</button>
+      <button class="btn green" id="srSave">${isRel ? "Release" : "Save"}</button></div>`, () => {
+    document.getElementById("srSave").addEventListener("click", async () => {
+      const user_id = employee ? employee.id : document.getElementById("srUser").value;
+      const amount = Number(document.getElementById("srAmt").value);
+      if (!user_id) { toast("Choose the employee", "error"); return; }
+      if (!(amount > 0)) { toast("Enter the amount", "error"); return; }
+      if (amount > available + 0.009) { toast(`Only ${money(available)} available`, "error"); return; }
+      try {
+        const r = await api("/expense-funds/sub-release", { method: "POST", body: {
+          txn_type: type, user_id, amount, txn_date: document.getElementById("srDate").value,
+          method: document.getElementById("srMethod").value, reference: document.getElementById("srRef").value,
+          purpose: document.getElementById("srPurpose").value } });
+        closeModal(); toast(`${r.txn_no} saved`, "success"); done();
+      } catch (e) {}
+    });
+  });
+}
+
 // ------------------------------------------------------------------ replenishment summary
 async function expViewReplenishment(id, done) {
   expShowReplenishment(await api(`/expense-replenishments/${id}`), done);
@@ -361,7 +430,9 @@ function expSummaryHtml(r, screen) {
     <table style="width:100%;max-width:460px;border-collapse:collapse;margin:0 auto 12px">
       <tr><td style="${td}">Beginning balance (${esc(r.period_from)})</td><td style="${td}" align="right">${money(s.beginning_balance)}</td></tr>
       <tr><td style="${td}">Add: Total budget / funds received</td><td style="${td}" align="right">${money(s.funds_received)}</td></tr>
-      ${s.cash_returned ? `<tr><td style="${td}">Less: Cash returned to Accounting</td><td style="${td}" align="right">(${money(s.cash_returned)})</td></tr>` : ""}
+      ${s.cash_returned ? `<tr><td style="${td}">Less: Cash returned</td><td style="${td}" align="right">(${money(s.cash_returned)})</td></tr>` : ""}
+      ${s.given_out ? `<tr><td style="${td}">Less: Released to other employees</td><td style="${td}" align="right">(${money(s.given_out)})</td></tr>` : ""}
+      ${s.given_back ? `<tr><td style="${td}">Add: Cash returned by those employees</td><td style="${td}" align="right">${money(s.given_back)}</td></tr>` : ""}
       <tr><td style="${td}">Less: Total expenses</td><td style="${td}" align="right">(${money(s.total_expense)})</td></tr>
       <tr style="font-weight:700;background:#f1f4f7"><td style="${td}">BALANCE ON HAND (${esc(r.period_to)})</td><td style="${td}" align="right">${money(s.ending_balance)}</td></tr>
       ${r.after_review ? `
@@ -390,7 +461,8 @@ function expSummaryHtml(r, screen) {
       <table style="border-collapse:collapse">${r.by_category.map(c => `<tr><td style="${td}">${esc(c.category)}</td><td style="${td}" align="right">${money(c.amount)}</td></tr>`).join("")}</table>` : ""}
     ${r.funds.length ? `<div style="font-weight:700;margin:10px 0 4px">Funds in the period</div>
       <table style="width:100%;border-collapse:collapse">${r.funds.map(t => `<tr><td style="${td}">${esc(t.txn_date)}</td><td style="${td}">${esc(t.txn_no)}</td>
-        <td style="${td}">${t.txn_type === "RELEASE" ? "Received" : "Returned"}</td><td style="${td}">${esc(t.purpose || "")} · ${esc(t.method || "")}</td>
+        <td style="${td}">${t.user_id !== r.user_id ? (t.txn_type === "RELEASE" ? "Released to " : "Returned by ") + esc(t.employee_name)
+          : (t.txn_type === "RELEASE" ? "Received" + (t.source_name ? " from " + esc(t.source_name) : "") : "Returned" + (t.source_name ? " to " + esc(t.source_name) : ""))}</td><td style="${td}">${esc(t.purpose || "")} · ${esc(t.method || "")}</td>
         <td style="${td}" align="right">${money(t.amount)}</td></tr>`).join("")}</table>` : ""}
     ${r.notes ? `<p><b>Notes:</b> ${esc(r.notes)}</p>` : ""}
     ${r.review_notes ? `<p><b>Accounting notes:</b> ${esc(r.review_notes)}</p>` : ""}
@@ -407,9 +479,15 @@ function expStatementHtml(d) {
   const s = d.statement;
   const td = "padding:4px 6px;border:1px solid #bbb";
   const rows = [
-    ...d.txns.filter(t => t.status === "POSTED").map(t => ({ date: t.txn_date, ref: t.txn_no,
-      desc: (t.txn_type === "RELEASE" ? "Fund received" : "Cash returned") + (t.purpose ? " — " + t.purpose : ""),
-      inn: t.txn_type === "RELEASE" ? t.amount : 0, out: t.txn_type === "RETURN" ? t.amount : 0 })),
+    ...d.txns.filter(t => t.status === "POSTED").map(t => {
+      const out = t.source_user_id === d.employee.id && t.user_id !== d.employee.id;
+      const desc = out
+        ? (t.txn_type === "RELEASE" ? `Released to ${t.employee_name}` : `Cash returned by ${t.employee_name}`)
+        : (t.txn_type === "RELEASE" ? "Fund received" + (t.source_name ? ` from ${t.source_name}` : "") : "Cash returned" + (t.source_name ? ` to ${t.source_name}` : ""));
+      const plus = out ? t.txn_type === "RETURN" : t.txn_type === "RELEASE";
+      return { date: t.txn_date, ref: t.txn_no, desc: desc + (t.purpose ? " — " + t.purpose : ""),
+        inn: plus ? t.amount : 0, out: plus ? 0 : t.amount };
+    }),
     ...d.expenses.filter(e => ["PENDING", "SUBMITTED", "APPROVED"].includes(e.status)
       && (!d.period.from || e.expense_date >= d.period.from) && (!d.period.to || e.expense_date <= d.period.to))
       .map(e => ({ date: e.expense_date, ref: e.expense_no, desc: `${e.category}: ${e.description}`, inn: 0, out: e.amount })),
@@ -424,8 +502,8 @@ function expStatementHtml(d) {
       ${rows.map(x => { bal += x.inn - x.out; return `<tr><td style="${td}">${esc(x.date)}</td><td style="${td}">${esc(x.ref)}</td><td style="${td}">${esc(x.desc)}</td>
         <td style="${td}" align="right">${x.inn ? money(x.inn) : ""}</td><td style="${td}" align="right">${x.out ? money(x.out) : ""}</td>
         <td style="${td}" align="right">${money(bal)}</td></tr>`; }).join("")}
-      <tr style="font-weight:700"><td style="${td}" colspan="3">TOTAL</td><td style="${td}" align="right">${money(s.funds_received)}</td>
-        <td style="${td}" align="right">${money(s.total_expense + s.cash_returned)}</td><td style="${td}" align="right">${money(s.ending_balance)}</td></tr>
+      <tr style="font-weight:700"><td style="${td}" colspan="3">TOTAL</td><td style="${td}" align="right">${money(s.funds_received + s.given_back)}</td>
+        <td style="${td}" align="right">${money(s.total_expense + s.cash_returned + s.given_out)}</td><td style="${td}" align="right">${money(s.ending_balance)}</td></tr>
     </table>
     <table style="width:100%;margin-top:36px;text-align:center"><tr>
       <td style="width:50%">_____________________<br>${esc(d.employee.name)}<br>Employee</td>
@@ -540,24 +618,24 @@ async function expTabSummary(body) {
       ${d.awaiting_review ? `<span class="badge warn" style="margin-left:auto">${d.awaiting_review} request(s) waiting for review</span>` : ""}
     </div>
     <div class="grid grid-4" style="margin-bottom:12px">
-      <div class="card stat-card green"><div class="label">Funds released</div><div class="value">${money(t.funds_received)}</div></div>
+      <div class="card stat-card green"><div class="label">Released by Accounting</div><div class="value">${money(t.company_released)}</div></div>
       <div class="card stat-card danger"><div class="label">Expenses</div><div class="value">${money(t.total_expense)}</div></div>
-      <div class="card stat-card"><div class="label">Cash returned</div><div class="value">${money(t.cash_returned)}</div></div>
+      <div class="card stat-card"><div class="label">Returned to Accounting</div><div class="value">${money(t.company_returned)}</div></div>
       <div class="card stat-card"><div class="label">Still with employees</div><div class="value">${money(t.ending_balance)}</div></div>
     </div>
     <div class="table-wrap"><table><thead><tr><th>Employee</th><th>Location</th><th>Beginning</th><th>Funds received</th>
-      <th>Returned</th><th>Expenses</th><th>Balance</th><th>Waiting</th><th></th></tr></thead><tbody>
+      <th>Returned</th><th>Released to others</th><th>Expenses</th><th>Balance</th><th>Waiting</th><th></th></tr></thead><tbody>
     ${d.rows.length ? d.rows.map(r => `<tr>
       <td><b>${esc(r.name)}</b><br><span style="font-size:11.5px;color:var(--muted)">${esc(r.role)}${r.active ? "" : " · inactive"}</span></td>
       <td>${esc(r.location_name || "")}</td><td>${money(r.beginning_balance)}</td><td>${money(r.funds_received)}</td>
-      <td>${money(r.cash_returned)}</td><td>${money(r.total_expense)}</td><td><b>${expBal(r.ending_balance)}</b></td>
+      <td>${money(r.cash_returned)}</td><td>${r.given_out ? money(r.given_out) : ""}</td><td>${money(r.total_expense)}</td><td><b>${expBal(r.ending_balance)}</b></td>
       <td style="font-size:12px">${r.pending_count ? `<span class="badge warn">${r.pending_count} not submitted · ${money(r.pending_amount)}</span><br>` : ""}
         ${r.submitted_count ? `<span class="badge blue">${r.submitted_count} for review · ${money(r.submitted_amount)}</span><br>` : ""}
         ${r.unconfirmed_count ? `<span class="badge gray">${r.unconfirmed_count} fund not confirmed</span>` : ""}</td>
       <td><button class="btn small esOpen" data-id="${r.user_id}">Open</button></td></tr>`).join("")
-      : `<tr><td colspan="9" style="color:var(--muted)">No funds released yet. Press <b>Release Fund</b> to give one to an employee.</td></tr>`}
+      : `<tr><td colspan="10" style="color:var(--muted)">No funds released yet. Press <b>Release Fund</b> to give one to an employee.</td></tr>`}
     ${d.rows.length ? `<tr style="font-weight:700;background:var(--bg)"><td colspan="2">TOTAL</td><td>${money(t.beginning_balance)}</td><td>${money(t.funds_received)}</td>
-      <td>${money(t.cash_returned)}</td><td>${money(t.total_expense)}</td><td>${money(t.ending_balance)}</td><td colspan="2"></td></tr>` : ""}
+      <td>${money(t.cash_returned)}</td><td>${money(t.given_out)}</td><td>${money(t.total_expense)}</td><td>${money(t.ending_balance)}</td><td colspan="2"></td></tr>` : ""}
     </tbody></table></div>`;
   body.querySelector("#esRun").addEventListener("click", () => {
     f.from = body.querySelector("#esFrom").value; f.to = body.querySelector("#esTo").value;
@@ -579,17 +657,18 @@ function expFundsSummaryHtml(d, f) {
     <table style="width:100%;border-collapse:collapse;margin-top:10px">
       <tr style="background:#f1f4f7"><th style="${td}" align="left">Employee</th><th style="${td}" align="left">Location</th>
         <th style="${td}" align="right">Beginning</th><th style="${td}" align="right">Funds received</th><th style="${td}" align="right">Returned</th>
-        <th style="${td}" align="right">Expenses</th><th style="${td}" align="right">Balance</th><th style="${td}" align="right">Not yet liquidated</th></tr>
+        <th style="${td}" align="right">Released to others</th><th style="${td}" align="right">Expenses</th><th style="${td}" align="right">Balance</th><th style="${td}" align="right">Not yet liquidated</th></tr>
       ${d.rows.map(r => `<tr><td style="${td}">${esc(r.name)}</td><td style="${td}">${esc(r.location_name || "")}</td>
         <td style="${td}" align="right">${money(r.beginning_balance)}</td><td style="${td}" align="right">${money(r.funds_received)}</td>
-        <td style="${td}" align="right">${money(r.cash_returned)}</td><td style="${td}" align="right">${money(r.total_expense)}</td>
+        <td style="${td}" align="right">${money(r.cash_returned)}</td><td style="${td}" align="right">${money(r.given_out)}</td><td style="${td}" align="right">${money(r.total_expense)}</td>
         <td style="${td}" align="right"><b>${money(r.ending_balance)}</b></td><td style="${td}" align="right">${money(r.pending_amount + r.submitted_amount)}</td></tr>`).join("")}
       <tr style="font-weight:700"><td style="${td}" colspan="2">TOTAL</td><td style="${td}" align="right">${money(t.beginning_balance)}</td>
-        <td style="${td}" align="right">${money(t.funds_received)}</td><td style="${td}" align="right">${money(t.cash_returned)}</td>
+        <td style="${td}" align="right">${money(t.funds_received)}</td><td style="${td}" align="right">${money(t.cash_returned)}</td><td style="${td}" align="right">${money(t.given_out)}</td>
         <td style="${td}" align="right">${money(t.total_expense)}</td><td style="${td}" align="right">${money(t.ending_balance)}</td>
         <td style="${td}" align="right">${money(t.pending_amount + t.submitted_amount)}</td></tr>
     </table>
-    <p style="font-size:11px;color:#555">Balance = Beginning + Funds received − Returned − Expenses (rejected and cancelled expenses not counted).
+    <p style="font-size:11px;color:#555">Balance = Beginning + Funds received − Returned − Released to other employees (net of cash they gave back) − Expenses
+      (rejected and cancelled expenses not counted). Released by Accounting: ${money(t.company_released)}; returned to Accounting: ${money(t.company_returned)}.
       “Not yet liquidated” = expenses recorded but not yet approved (all dates).</p>
     <table style="width:100%;margin-top:36px;text-align:center"><tr>
       <td style="width:50%">_____________________<br>${esc(state.user.name)}<br>Prepared by</td>

@@ -5182,6 +5182,7 @@ async function renderRoles(c) {
       remittances: "Remittance & Deposits (remittances, cheques, bank deposits, other cash, reconciliation)",
       delivery_schedule: "Delivery Schedule (calendar of booked-order deliveries and truck loads)",
       expense_funds: "Expense Funds (release funds to employees, review expenses & replenishments)",
+      expense_sub_release: "Expense Fund: release from own fund to other employees (e.g. Supervisor)",
     };
     openModal(`${locked ? "View" : "Edit"} Modules — ${name}`, `
       ${locked ? `<p style="color:var(--muted);font-size:13px">${name === "OPERATION_HEAD" ? "Operation Head always has full access to every module (everything except the System Reset)" : "Admin always has full access to every module"} — this can't be changed.</p>` : ""}

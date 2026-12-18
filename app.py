@@ -9883,17 +9883,29 @@ def _ef_date(v, field, default_today=True):
     return str(d)
 
 
+EF_ZERO = {"received": 0.0, "returned": 0.0, "expenses": 0.0, "given": 0.0, "given_back": 0.0}
+
+
+def _ef_net(t):
+    """Balance movement: received - returned - expenses - given to others
+    + cash given back by them."""
+    return round(t["received"] - t["returned"] - t["expenses"] - t["given"] + t["given_back"], 2)
+
+
 def _ef_totals(conn, user_ids=None, date_from=None, date_to=None):
-    """Per user: funds received, cash returned, expenses (live) for dates in
-    [date_from, date_to] (None = unbounded). Returns {user_id: {...}}."""
+    """Per user, for dates in [date_from, date_to] (None = unbounded):
+    received (funds released to them, by Accounting or another fund holder),
+    returned (cash they gave back), expenses (live), given (released from
+    their own fund to other employees), given_back (cash those employees
+    returned to them). Returns {user_id: {...}}."""
     out = {}
 
-    def where(col):
+    def where(col, ucol="user_id"):
         conds, params = [], []
         if user_ids is not None:
             if not user_ids:
                 return " AND 0", []
-            conds.append(f"user_id IN ({','.join('?' * len(user_ids))})")
+            conds.append(f"{ucol} IN ({','.join('?' * len(user_ids))})")
             params += list(user_ids)
         if date_from:
             conds.append(f"{col} >= ?"); params.append(date_from)
@@ -9902,13 +9914,18 @@ def _ef_totals(conn, user_ids=None, date_from=None, date_to=None):
         return ("".join(" AND " + c for c in conds)), params
 
     def slot(uid):
-        return out.setdefault(uid, {"received": 0.0, "returned": 0.0, "expenses": 0.0})
+        return out.setdefault(uid, dict(EF_ZERO))
 
     w, p = where("txn_date")
     for r in conn.execute(
             f"""SELECT user_id, txn_type, COALESCE(SUM(amount),0) amt FROM expense_fund_txns
                 WHERE status='POSTED'{w} GROUP BY user_id, txn_type""", p):
         slot(r["user_id"])["received" if r["txn_type"] == "RELEASE" else "returned"] += r["amt"]
+    w, p = where("txn_date", "source_user_id")
+    for r in conn.execute(
+            f"""SELECT source_user_id, txn_type, COALESCE(SUM(amount),0) amt FROM expense_fund_txns
+                WHERE status='POSTED' AND source_user_id IS NOT NULL{w} GROUP BY source_user_id, txn_type""", p):
+        slot(r["source_user_id"])["given" if r["txn_type"] == "RELEASE" else "given_back"] += r["amt"]
     w, p = where("expense_date")
     for r in conn.execute(
             f"""SELECT user_id, COALESCE(SUM(amount),0) amt FROM expenses
@@ -9926,13 +9943,13 @@ def _ef_day_before(d):
 
 def _ef_statement(conn, user_id, date_from, date_to):
     """Beginning balance, movements in the period and ending balance."""
-    zero = {"received": 0.0, "returned": 0.0, "expenses": 0.0}
-    before = _ef_totals(conn, [user_id], None, _ef_day_before(date_from)).get(user_id, zero) if date_from else zero
-    inper = _ef_totals(conn, [user_id], date_from, date_to).get(user_id, zero)
-    beginning = round(before["received"] - before["returned"] - before["expenses"], 2)
-    ending = round(beginning + inper["received"] - inper["returned"] - inper["expenses"], 2)
+    before = _ef_totals(conn, [user_id], None, _ef_day_before(date_from)).get(user_id, EF_ZERO) if date_from else EF_ZERO
+    inper = _ef_totals(conn, [user_id], date_from, date_to).get(user_id, EF_ZERO)
+    beginning = _ef_net(before)
+    ending = round(beginning + _ef_net(inper), 2)
     return {"beginning_balance": beginning, "funds_received": inper["received"], "cash_returned": inper["returned"],
-            "total_expense": inper["expenses"], "ending_balance": ending}
+            "total_expense": inper["expenses"], "given_out": inper["given"], "given_back": inper["given_back"],
+            "ending_balance": ending}
 
 
 def _ef_user(conn, user_id):
@@ -9941,11 +9958,23 @@ def _ef_user(conn, user_id):
            LEFT JOIN locations l ON l.id=u.location_id WHERE u.id=?""", (user_id,)).fetchone()
 
 
-def _ef_target_user(conn, u, requested):
+def _ef_is_funder(conn, funder_id, user_id):
+    """True if funder_id ever released part of their own fund to user_id."""
+    return conn.execute(
+        "SELECT 1 FROM expense_fund_txns WHERE source_user_id=? AND user_id=? AND txn_type='RELEASE' LIMIT 1",
+        (funder_id, user_id)).fetchone() is not None
+
+
+def _can_sub_release(conn, u):
+    return is_admin_like(u["role"]) or has_module_access(conn, u["role"], "expense_sub_release")
+
+
+def _ef_target_user(conn, u, requested, view_only=False):
     """The employee whose fund is being looked at / recorded for: yourself, or
-    (Accounting / Manager / Admin) anyone."""
+    (Accounting / Manager / Admin) anyone. With view_only, also someone you
+    released part of your own fund to."""
     if requested and int(requested) != u["id"]:
-        if not _is_expense_finance(conn, u):
+        if not _is_expense_finance(conn, u) and not (view_only and _ef_is_funder(conn, u["id"], int(requested))):
             return None, (jsonify(error="Forbidden: you can only see your own expense fund"), 403)
         target = _ef_user(conn, int(requested))
         if not target:
@@ -9975,8 +10004,9 @@ EXPENSE_SELECT = """SELECT e.*, u.name employee_name, l.name location_name, rb.n
                     LEFT JOIN expense_replenishments rp ON rp.id=e.replenishment_id"""
 
 EF_TXN_SELECT = """SELECT t.*, u.name employee_name, l.name location_name, rb.name recorded_by_name,
-                          cb.name cancelled_by_name, rp.rep_no
+                          cb.name cancelled_by_name, rp.rep_no, su.name source_name
                    FROM expense_fund_txns t JOIN users u ON u.id=t.user_id
+                   LEFT JOIN users su ON su.id=t.source_user_id
                    LEFT JOIN locations l ON l.id=t.location_id
                    LEFT JOIN users rb ON rb.id=t.recorded_by
                    LEFT JOIN users cb ON cb.id=t.cancelled_by
@@ -9997,13 +10027,15 @@ def expense_fund_options():
     conn = get_db()
     u = session["user"]
     finance = _is_expense_finance(conn, u)
+    sub_release = _can_sub_release(conn, u)
     employees = []
-    if finance:
+    if finance or sub_release:
         employees = [dict(r) for r in conn.execute(
             """SELECT u.id, u.name, u.role, u.location_id, l.name location_name FROM users u
                LEFT JOIN locations l ON l.id=u.location_id WHERE u.active=1 ORDER BY u.name""")]
     conn.close()
     return jsonify(categories=EXPENSE_CATEGORIES, methods=EXPENSE_FUND_METHODS, is_finance=finance,
+                   can_sub_release=sub_release,
                    employees=employees, allowed_ext=sorted(EXPENSE_ALLOWED_EXT), max_files=EXPENSE_MAX_FILES)
 
 
@@ -10014,7 +10046,7 @@ def expense_fund_account():
     and replenishment requests. Yourself, or anyone for Accounting."""
     u = session["user"]
     conn = get_db()
-    target, err = _ef_target_user(conn, u, request.args.get("user_id"))
+    target, err = _ef_target_user(conn, u, request.args.get("user_id"), view_only=True)
     if err:
         conn.close()
         return err
@@ -10027,7 +10059,7 @@ def expense_fund_account():
         return jsonify(error=str(e)), 400
     overall = _ef_statement(conn, uid, None, None)
     statement = _ef_statement(conn, uid, date_from, date_to)
-    tw, tp = "t.user_id=?", [uid]
+    tw, tp = "(t.user_id=? OR t.source_user_id=?)", [uid, uid]
     ew, ep = "e.user_id=?", [uid]
     if date_from:
         tw += " AND t.txn_date>=?"; tp.append(date_from)
@@ -10046,8 +10078,25 @@ def expense_fund_account():
     unconfirmed = conn.execute(
         """SELECT COUNT(*) c, COALESCE(SUM(amount),0) amt FROM expense_fund_txns
            WHERE user_id=? AND status='POSTED' AND txn_type='RELEASE' AND acknowledged_at IS NULL""", (uid,)).fetchone()
+    # Employees this person released part of their own fund to, and what
+    # each still holds — the fund holder answers for it until it's liquidated.
+    given_to = []
+    for r in conn.execute(
+            """SELECT t.user_id, us.name, us.role,
+                      SUM(CASE WHEN t.txn_type='RELEASE' THEN t.amount ELSE 0 END) given,
+                      SUM(CASE WHEN t.txn_type='RETURN' THEN t.amount ELSE 0 END) given_back
+               FROM expense_fund_txns t JOIN users us ON us.id=t.user_id
+               WHERE t.source_user_id=? AND t.status='POSTED' GROUP BY t.user_id ORDER BY us.name""", (uid,)):
+        g = dict(r)
+        g["balance"] = _ef_statement(conn, g["user_id"], None, None)["ending_balance"]
+        g["pending"] = round(conn.execute(
+            "SELECT COALESCE(SUM(amount),0) FROM expenses WHERE user_id=? AND status IN ('PENDING','SUBMITTED')",
+            (g["user_id"],)).fetchone()[0], 2)
+        given_to.append(g)
+    can_sub = target["id"] == u["id"] and _can_sub_release(conn, u)
     conn.close()
     return jsonify(employee=dict(target), balance=overall["ending_balance"], overall=overall, statement=statement,
+                   given_to=given_to, can_sub_release=can_sub,
                    period={"from": date_from, "to": date_to}, txns=txns, expenses=expenses, replenishments=reps,
                    pending_count=pending["c"], pending_amount=round(pending["amt"], 2),
                    unconfirmed_count=unconfirmed["c"], unconfirmed_amount=round(unconfirmed["amt"], 2))
@@ -10077,20 +10126,20 @@ def expense_fund_summary():
            AND acknowledged_at IS NULL GROUP BY user_id""")}
     users = {r["id"]: r for r in conn.execute(
         "SELECT u.id, u.name, u.role, u.active, u.location_id, l.name location_name FROM users u LEFT JOIN locations l ON l.id=u.location_id")}
-    zero = {"received": 0.0, "returned": 0.0, "expenses": 0.0}
     rows = []
     for uid in uids:
         us = users.get(uid)
         if not us or (location_id and us["location_id"] != location_id):
             continue
-        b, p = before.get(uid, zero), inper.get(uid, zero)
-        beginning = round(b["received"] - b["returned"] - b["expenses"], 2)
+        b, p = before.get(uid, EF_ZERO), inper.get(uid, EF_ZERO)
+        beginning = _ef_net(b)
         w = waiting.get(uid, {})
         rows.append({
             "user_id": uid, "name": us["name"], "role": us["role"], "active": us["active"],
             "location_name": us["location_name"], "beginning_balance": beginning,
             "funds_received": p["received"], "cash_returned": p["returned"], "total_expense": p["expenses"],
-            "ending_balance": round(beginning + p["received"] - p["returned"] - p["expenses"], 2),
+            "given_out": round(p["given"] - p["given_back"], 2),
+            "ending_balance": round(beginning + _ef_net(p), 2),
             "pending_count": w.get("pending_count") or 0, "pending_amount": round(w.get("pending_amount") or 0, 2),
             "submitted_count": w.get("submitted_count") or 0, "submitted_amount": round(w.get("submitted_amount") or 0, 2),
             "unconfirmed_count": unconf.get(uid, 0),
@@ -10098,7 +10147,19 @@ def expense_fund_summary():
     rows.sort(key=lambda r: r["name"].lower())
     tot = {k: round(sum(r[k] for r in rows), 2) for k in
            ("beginning_balance", "funds_received", "cash_returned", "total_expense", "ending_balance",
-            "pending_amount", "submitted_amount")}
+            "pending_amount", "submitted_amount", "given_out")}
+    # Money that left / came back to Accounting (not passed between employees).
+    cw, cp = "", []
+    if date_from:
+        cw += " AND t.txn_date>=?"; cp.append(date_from)
+    if date_to:
+        cw += " AND t.txn_date<=?"; cp.append(date_to)
+    if location_id:
+        cw += " AND u.location_id=?"; cp.append(location_id)
+    for typ, key in (("RELEASE", "company_released"), ("RETURN", "company_returned")):
+        tot[key] = round(conn.execute(
+            f"""SELECT COALESCE(SUM(t.amount),0) FROM expense_fund_txns t JOIN users u ON u.id=t.user_id
+                WHERE t.status='POSTED' AND t.source_user_id IS NULL AND t.txn_type=?{cw}""", [typ] + cp).fetchone()[0], 2)
     awaiting = conn.execute("SELECT COUNT(*) FROM expense_replenishments WHERE status='SUBMITTED'").fetchone()[0]
     conn.close()
     return jsonify(rows=rows, totals=tot, period={"from": date_from, "to": date_to}, awaiting_review=awaiting)
@@ -10146,6 +10207,66 @@ def create_expense_fund_txn():
     return jsonify(id=cur.lastrowid, txn_no=txn_no), 201
 
 
+@app.post("/api/expense-funds/sub-release")
+@login_required
+def sub_release_expense_fund():
+    """A fund holder (e.g. a Supervisor) releases part of their own fund to
+    another employee (txn_type RELEASE), or records cash that employee gave
+    back to them (RETURN). Only up to what they / the employee hold."""
+    u = session["user"]
+    d = request.get_json(force=True)
+    conn = get_db()
+    if not _can_sub_release(conn, u):
+        conn.close()
+        return jsonify(error="Forbidden: your role can't release funds to other employees"), 403
+    txn_type = (d.get("txn_type") or "RELEASE").upper()
+    if txn_type not in ("RELEASE", "RETURN"):
+        conn.close()
+        return jsonify(error="txn_type must be RELEASE or RETURN"), 400
+    try:
+        amount = _ef_money(d.get("amount"))
+        txn_date = _ef_date(d.get("txn_date"), "Date")
+    except ValueError as e:
+        conn.close()
+        return jsonify(error=str(e)), 400
+    target = _ef_user(conn, d.get("user_id") or 0)
+    if not target:
+        conn.close()
+        return jsonify(error="Choose the employee"), 400
+    if target["id"] == u["id"]:
+        conn.close()
+        return jsonify(error="Choose another employee, not yourself"), 400
+    purpose = (d.get("purpose") or "").strip()
+    if txn_type == "RELEASE":
+        if not purpose:
+            conn.close()
+            return jsonify(error="Purpose is required (what the fund is for)"), 400
+        mine = _ef_statement(conn, u["id"], None, None)["ending_balance"]
+        if amount > mine + 0.009:
+            conn.close()
+            return jsonify(error=f"You only hold ₱{max(mine, 0):,.2f} of your fund — you can't release ₱{amount:,.2f}"), 400
+    else:
+        if not _ef_is_funder(conn, u["id"], target["id"]):
+            conn.close()
+            return jsonify(error=f"You didn't release a fund to {target['name']}"), 400
+        theirs = _ef_statement(conn, target["id"], None, None)["ending_balance"]
+        if amount > theirs + 0.009:
+            conn.close()
+            return jsonify(error=f"{target['name']} only holds ₱{max(theirs, 0):,.2f} of the fund"), 400
+    prefix = "EFR" if txn_type == "RELEASE" else "EFT"
+    txn_no = next_number(conn, prefix, "expense_fund_txns", "txn_no")
+    cur = conn.execute(
+        """INSERT INTO expense_fund_txns (txn_no, txn_date, user_id, location_id, txn_type, amount, method,
+               reference, purpose, source_user_id, recorded_by) VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+        (txn_no, txn_date, target["id"], target["location_id"], txn_type, amount, d.get("method") or "Cash",
+         (d.get("reference") or "").strip() or None, purpose or None, u["id"], u["id"]))
+    audit(conn, "FUND_SUB_RELEASE" if txn_type == "RELEASE" else "FUND_SUB_RETURN", "EXPENSE_FUNDS", cur.lastrowid,
+          f"{txn_no} {u['name']} {'→' if txn_type == 'RELEASE' else '←'} {target['name']} ₱{amount:,.2f} {purpose}".strip())
+    conn.commit()
+    conn.close()
+    return jsonify(id=cur.lastrowid, txn_no=txn_no), 201
+
+
 @app.post("/api/expense-funds/txns/<int:tid>/acknowledge")
 @login_required
 def acknowledge_expense_fund(tid):
@@ -10168,21 +10289,31 @@ def acknowledge_expense_fund(tid):
 
 
 @app.post("/api/expense-funds/txns/<int:tid>/cancel")
-@_expense_finance_required
+@login_required
 def cancel_expense_fund_txn(tid):
+    """Accounting: any entry. A fund holder: their own release to another
+    employee while it is not yet confirmed received, or a return they recorded."""
     reason = ((request.get_json(silent=True) or {}).get("reason") or "").strip()
     if not reason:
         return jsonify(error="A reason is required"), 400
+    u = session["user"]
     conn = get_db()
     t = conn.execute("SELECT * FROM expense_fund_txns WHERE id=?", (tid,)).fetchone()
     if not t:
         conn.close()
         return jsonify(error="Not found"), 404
+    if not _is_expense_finance(conn, u):
+        if t["source_user_id"] != u["id"]:
+            conn.close()
+            return jsonify(error="Forbidden: only Accounting / Manager / Admin can cancel this"), 403
+        if t["txn_type"] == "RELEASE" and t["acknowledged_at"]:
+            conn.close()
+            return jsonify(error="Already confirmed received by the employee — ask Accounting, or record the cash returned"), 400
     if t["status"] != "POSTED":
         conn.close()
         return jsonify(error="Already cancelled"), 400
     conn.execute("""UPDATE expense_fund_txns SET status='CANCELLED', cancelled_at=datetime('now'), cancelled_by=?,
-                    cancel_reason=? WHERE id=?""", (session["user"]["id"], reason, tid))
+                    cancel_reason=? WHERE id=?""", (u["id"], reason, tid))
     audit(conn, "CANCEL", "EXPENSE_FUNDS", tid, f"{t['txn_no']} ₱{t['amount']:,.2f}: {reason}")
     conn.commit()
     conn.close()
@@ -10269,6 +10400,11 @@ def _ef_can_touch_expense(conn, u, e):
     return e["user_id"] == u["id"] or e["recorded_by"] == u["id"] or _is_expense_finance(conn, u)
 
 
+def _ef_can_view_expense(conn, u, e):
+    """Also the fund holder who released the fund to that employee."""
+    return _ef_can_touch_expense(conn, u, e) or _ef_is_funder(conn, u["id"], e["user_id"])
+
+
 @app.post("/api/expenses/<int:eid>/attachments")
 @login_required
 def add_expense_attachments(eid):
@@ -10305,7 +10441,7 @@ def download_expense_attachment(aid):
     row = conn.execute(
         """SELECT a.*, e.user_id, e.recorded_by FROM expense_attachments a JOIN expenses e ON e.id=a.expense_id
            WHERE a.id=?""", (aid,)).fetchone()
-    if not row or not _ef_can_touch_expense(conn, u, row):
+    if not row or not _ef_can_view_expense(conn, u, row):
         conn.close()
         return jsonify(error="Not found"), 404
     data, filename, mimetype = row["file_data"], row["filename"], row["mimetype"]
@@ -10356,7 +10492,7 @@ def _ef_replenishment(conn, rid):
                            key=lambda e: (e["expense_date"], e["id"]))
     # Auto-generated summary, as it stood when the request was submitted.
     r["summary"] = {k: r[k] for k in ("beginning_balance", "funds_received", "cash_returned", "total_expense",
-                                      "ending_balance")}
+                                      "given_out", "given_back", "ending_balance")}
     if r["status"] == "REPLENISHED":
         # A rejected expense goes back on the employee's balance (they still
         # hold that cash); the replenishment released tops the fund up.
@@ -10364,9 +10500,9 @@ def _ef_replenishment(conn, rid):
             "rejected_back": r["rejected_total"] or 0, "replenished": r["replenished_amount"] or 0,
             "new_balance": round(r["ending_balance"] + (r["rejected_total"] or 0) + (r["replenished_amount"] or 0), 2)}
     r["funds"] = [dict(x) for x in conn.execute(
-        EF_TXN_SELECT + """ WHERE t.user_id=? AND t.status='POSTED' AND t.txn_date BETWEEN ? AND ?
+        EF_TXN_SELECT + """ WHERE (t.user_id=? OR t.source_user_id=?) AND t.status='POSTED' AND t.txn_date BETWEEN ? AND ?
                             AND COALESCE(t.replenishment_id,0)<>? ORDER BY t.txn_date, t.id""",
-        (r["user_id"], r["period_from"], r["period_to"], rid))]
+        (r["user_id"], r["user_id"], r["period_from"], r["period_to"], rid))]
     by_cat = {}
     for e in r["expenses"]:
         if e["status"] in EXPENSE_LIVE_STATUSES:
@@ -10415,15 +10551,17 @@ def create_expense_replenishment():
     # Balance is what the employee really holds now; Beginning is worked
     # back from it so the summary always adds up.
     ending = _ef_statement(conn, uid, None, None)["ending_balance"]
-    inper = _ef_totals(conn, [uid], period_from, period_to).get(uid, {"received": 0.0, "returned": 0.0})
-    beginning = round(ending + total - inper["received"] + inper["returned"], 2)
+    inper = _ef_totals(conn, [uid], period_from, period_to).get(uid, EF_ZERO)
+    beginning = round(ending + total - inper["received"] + inper["returned"] + inper["given"] - inper["given_back"], 2)
     rep_no = next_number(conn, "RPL", "expense_replenishments", "rep_no")
     cur = conn.execute(
         """INSERT INTO expense_replenishments (rep_no, user_id, location_id, submitted_by, period_from, period_to,
-               total_expense, expense_count, beginning_balance, funds_received, cash_returned, ending_balance, notes)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               total_expense, expense_count, beginning_balance, funds_received, cash_returned, given_out, given_back,
+               ending_balance, notes)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (rep_no, uid, target["location_id"], u["id"], period_from, period_to, total, len(pend),
-         beginning, inper["received"], inper["returned"], ending, (d.get("notes") or "").strip() or None))
+         beginning, inper["received"], inper["returned"], inper["given"], inper["given_back"], ending,
+         (d.get("notes") or "").strip() or None))
     rid = cur.lastrowid
     conn.executemany("UPDATE expenses SET status='SUBMITTED', replenishment_id=? WHERE id=?", [(rid, e["id"]) for e in pend])
     audit(conn, "SUBMIT", "EXPENSE_REPLENISHMENT", rid, f"{rep_no} {target['name']} {len(pend)} expense(s) ₱{total:,.2f}")
