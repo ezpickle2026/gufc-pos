@@ -32,6 +32,28 @@ model maps cleanly onto Postgres+Prisma if/when you want to migrate.
 
 ## What's new in this update
 
+- **Monthly Cashback for MRTO, ERTO and Solus customers (applied as a discount on their next orders).**
+  - Tanks bought in a month earn a cashback **per tank** by tier: **51–150 tanks = ₱20/tank, 151–250 = ₱40/tank,
+    251 and above = ₱60/tank** (e.g. 151 tanks in December = 151 × ₱40 = ₱6,040). Only completed, non-voided sales count.
+  - On the **1st of the next month** the month is credited automatically to each customer's **cashback balance**
+    (or press *Credit this month now* on the Cashback page). The balance is then **divided across their orders**: each
+    order takes off *tanks in the order × the rate per tank* (e.g. 10 tanks × ₱40 = ₱400) until the balance is used up.
+    Unused balance carries over to the next months.
+  - **POS checkout** shows *🎁 Cashback: −₱400 (10 tanks × ₱40 · balance ₱6,040 → ₱5,640)* and the lower total; the
+    cashier can untick it for one order (noted in the Audit Log). **For Delivery** orders get it on **Mark Delivered**.
+    The receipt, delivery receipt and sale details show *Less: Cashback*; the Sales report remarks say *Cashback*.
+    The cashback is part of the sale's discount, so the total, receivable and WHT follow it.
+  - **Void** a sale → its cashback goes back on the balance. Void / edit a sale of a month already credited → that
+    customer's month is **recounted** automatically (posted as a *Recount* entry).
+  - **Cashback page** (Customers & Money; Accounting, Manager, Admin / Operation Head, or any role given *Cashback* in
+    Manage Roles): per month and customer — tanks bought, rate, **cashback earned for next month**, tanks still needed
+    for the next tier, and the **balance sheet**: Beginning, Credited, Used on orders, Given back / Corrections,
+    **Ending balance**. Excel / PDF / Print. **Balance sheet** per customer: every credit and every order it was used
+    on, with running balance (date range, Excel / PDF / Print), and **± Correction** (e.g. balance paid out in cash,
+    reason required, in the Audit Log). Nothing is deleted.
+  - **⚙ Settings** (Admin / Manager): on/off, categories (default MRTO, ERTO, Solus), the tiers, which tanks count
+    (default every cylinder product) and the first month counted (default the month the update was installed).
+
 - **Memorandum (printable, on the company letterhead).**
   - New page **Memorandum** under *Reports & Admin* — only **Accounting, Manager and Admin** (Operation Head too, as it
     has every Admin screen). Other roles don't see it and the server refuses them.

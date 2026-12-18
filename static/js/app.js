@@ -72,6 +72,7 @@ const NAV = [
   { id: "customers", label: "Customers", icon: "\u{1F465}", module: "customers" },
   { id: "receivables", label: "Receivables", icon: "\u{1F4B0}", module: "receivables" },
   { id: "remittances", label: "Remittance & Deposits", icon: "\u{1F3E6}", module: "remittances" },
+  { id: "cashback", label: "Cashback", icon: "\u{1F381}", module: "cashback" },
   { id: "expense_funds", label: "Expense Funds", icon: "\u{1F4B8}", module: "expense_funds" },
   { id: "my_expense_fund", label: "My Expense Fund", icon: "\u{1F45B}", any: true },
   { id: "cylinder_deposits", label: "Cylinder Deposits", icon: "\u{1F6E2}\uFE0F", module: "cylinder_deposits" },
@@ -242,7 +243,7 @@ function render() {
     client_pin: renderClientPin, client_map: renderClientMap, remittances: renderRemittances,
     delivery_schedule: renderDeliverySchedule,
     expense_funds: renderExpenseFunds, my_expense_fund: renderMyExpenseFund,
-    memos: renderMemos,
+    memos: renderMemos, cashback: renderCashback,
   };
   (views[state.view] || renderDashboard)(c);
 }
@@ -772,13 +773,14 @@ async function openCheckout(locationId) {
       <input type="checkbox" id="whtCheck" style="width:auto;margin:0"> Withholding tax (1%)</label>
       <div id="whtInfo" style="display:none;font-size:12.5px;color:var(--muted);margin-top:4px">
         Gross ${money(gross)} &divide; 1.12 = ${money(gross / 1.12)} &times; 1% = <b>&minus;${money(withholdingTax(gross))}</b></div></div>
+    <div class="field" id="cbBox" style="display:none;background:#fff8e6;border:1px solid #f0d58a;padding:8px 10px;border-radius:8px"></div>
     <div class="field"><label>Total Due</label><div style="font-size:20px;font-weight:800" id="totalDue">${money(total)}</div>
       <div id="commercialNote" style="display:none;font-size:12.5px;color:var(--muted);margin-top:4px"></div></div>
     <div class="field" style="background:var(--bg);padding:8px 10px;border-radius:8px">
       <label style="display:flex;align-items:center;gap:8px;cursor:pointer;margin:0">
         <input type="checkbox" id="forDeliveryCheck" style="width:auto;margin:0"> <b>For Delivery</b> &mdash; deliver later (tomorrow or another day)</label>
       <div id="forDeliveryFields" style="display:none;margin-top:8px">
-        <div style="font-size:12.5px;color:var(--muted);margin-bottom:6px">The order is saved with today's prices, but stock, payment and
+        <div style="font-size:12.5px;color:var(--muted);margin-bottom:6px">Cashback (if any) is taken off when it is delivered. The order is saved with today's prices, but stock, payment and
           sales are recorded only when you <b>Mark Delivered</b> on the For Delivery page. It counts in the End of Day report of the delivery day.</div>
         <input type="text" id="fdAddress" maxlength="300" placeholder="Delivery address (optional)" style="width:100%;margin-bottom:6px">
         <input type="text" id="fdNotes" maxlength="300" placeholder="Notes, e.g. deliver tomorrow AM (optional)" style="width:100%">
@@ -828,7 +830,9 @@ async function openCheckout(locationId) {
       const commercialCredit = document.getElementById("saleType").value === "CREDIT" && cust
         && (cust.category || "").trim().toLowerCase() === "commercial";
       const t = cartTotalsFor(commercialCredit);
-      gross = t.total;
+      const cbOn = document.getElementById("cbApply");
+      const cbAmt = cbQuote.amount > 0 && (!cbOn || cbOn.checked) ? cbQuote.amount : 0;
+      gross = Math.round((t.total - cbAmt) * 100) / 100;
       const wht = document.getElementById("whtCheck").checked;
       total = wht ? Math.round((gross - withholdingTax(gross)) * 100) / 100 : gross;
       document.getElementById("whtInfo").innerHTML =
@@ -843,11 +847,43 @@ async function openCheckout(locationId) {
       if (amts.length === 1 && Math.abs((parseFloat(amts[0].value) || 0) - prev) < 0.005) amts[0].value = total;
       recalc();
     }
+    // Monthly cashback (MRTO / ERTO / Solus): the balance from earlier months,
+    // taken off per tank in this order. The server computes the same amount.
+    let cbQuote = { amount: 0 };
+    let cbSeq = 0;
+    async function refreshCashback() {
+      const box = document.getElementById("cbBox");
+      const seq = ++cbSeq;
+      cbQuote = { amount: 0 };
+      box.style.display = "none";
+      if (custSelect.value) {
+        try {
+          const q = await api("/cashback/preview", { method: "POST", body: {
+            customer_id: custSelect.value, sale_type: document.getElementById("saleType").value,
+            items: state.cart.map(cartItemPayload) } });
+          if (seq !== cbSeq) return;
+          cbQuote = q;
+          if (q.eligible && q.balance > 0.009) {
+            box.style.display = "";
+            box.innerHTML = q.amount > 0
+              ? `<label style="display:flex;align-items:center;gap:8px;cursor:pointer;margin:0">
+                  <input type="checkbox" id="cbApply" style="width:auto;margin:0" checked>
+                  <b>\u{1F381} Cashback: &minus;${money(q.amount)}</b></label>
+                <div style="font-size:12.5px;color:var(--muted);margin-top:2px">${q.tanks} tank(s) &times; ${money(q.rate)}
+                  &middot; balance ${money(q.balance)} &rarr; ${money(q.balance - q.amount)} after this order</div>`
+              : `<div style="font-size:12.5px">\u{1F381} Cashback balance ${money(q.balance)} — no counted tanks in this order.</div>`;
+            const cb = document.getElementById("cbApply");
+            if (cb) cb.addEventListener("change", refreshTotal);
+          }
+        } catch (e) { if (seq !== cbSeq) return; }
+      }
+      refreshTotal();
+    }
     document.getElementById("whtCheck").addEventListener("change", refreshTotal);
-    custSelect.addEventListener("change", refreshTotal);
+    custSelect.addEventListener("change", refreshCashback);
     document.getElementById("saleType").addEventListener("change", (e) => {
       if (e.target.value === "CASH" && payRows.children.length === 0) addRow(total);
-      refreshTotal();
+      refreshCashback();
     });
     addRow(total); // default: single cash payment for full total
     const fdCheck = document.getElementById("forDeliveryCheck");
@@ -895,6 +931,7 @@ async function openCheckout(locationId) {
         sale_type: document.getElementById("saleType").value,
         items: state.cart.map(cartItemPayload),
         payments,
+        apply_cashback: !(document.getElementById("cbApply") && !document.getElementById("cbApply").checked),
       };
       try {
         const result = await api("/sales", { method: "POST", body });
@@ -938,7 +975,8 @@ function printReceipt(result) {
         <div class="r58-sub">${row(`${i.qty} x ${money(i.price)}`, money(i.subtotal))}</div>${i.discount_amount > 0 ? `<div class="r58-sub">${row(`Less: ${esc(i.discount_name)}`, `-${money(i.discount_amount)}`)}</div>` : ""}</div>`).join("")}
       ${hr}
       ${row("Subtotal:", money(sale.subtotal))}
-      ${row("Discount:", money(sale.discount))}
+      ${row("Discount:", money(sale.discount - (sale.cashback || 0)))}
+      ${sale.cashback > 0 ? row("Less: Cashback:", `-${money(sale.cashback)}`) : ""}
       ${row("Total:", money(sale.total), true)}
       ${sale.withholding_tax > 0 ? row("Less 1% WHT:", `-${money(sale.withholding_tax)}`) + row("Amount Due:", money(sale.total - sale.withholding_tax), true) : ""}
       ${hr}
@@ -1046,11 +1084,14 @@ async function renderForDelivery(c) {
       });
     });
   };
-  window.__fdDeliver = id => {
+  window.__fdDeliver = async id => {
     const o = rows.find(r => r.id === id);
     const hasCustomer = !!o.customer_id;
     const wht = (gross) => Math.round((gross - withholdingTax(gross)) * 100) / 100;
-    let due = o.amount_due;
+    let cbQ = { amount: 0 };
+    if (hasCustomer) { try { cbQ = await api("/cashback/preview", { method: "POST", body: { pending_id: id } }); } catch (e) {} }
+    const base = Math.round((o.total - (cbQ.amount || 0)) * 100) / 100;
+    let due = cbQ.amount > 0 ? (o.withholding_tax ? wht(base) : base) : o.amount_due;
     openModal(`Mark Delivered: ${esc(o.pending_no)}`, `
       <p style="margin-top:0">${esc(o.customer_name || "Walk-in")} &middot; ${o.items.map(i => `${esc(i.product_name)} x${i.qty}`).join(", ")}<br>
         <span style="color:var(--muted);font-size:12.5px">The sale is recorded now (today's sales and End of Day report), stock is deducted, at the prices locked on ${esc(o.ts.slice(0, 10))}.</span></p>
@@ -1060,6 +1101,9 @@ async function renderForDelivery(c) {
       </select></div>
       <div class="field"><label style="display:flex;align-items:center;gap:8px;cursor:pointer">
         <input type="checkbox" id="fdWht" style="width:auto;margin:0" ${o.withholding_tax ? "checked" : ""}> Withholding tax (1%)</label></div>
+      ${cbQ.amount > 0 ? `<div class="field" style="background:#fff8e6;border:1px solid #f0d58a;padding:8px 10px;border-radius:8px">
+        <b>\u{1F381} Cashback: &minus;${money(cbQ.amount)}</b><div style="font-size:12.5px;color:var(--muted)">${cbQ.tanks} tank(s) &times; ${money(cbQ.rate)}
+        &middot; balance ${money(cbQ.balance)} &rarr; ${money(cbQ.balance - cbQ.amount)}</div></div>` : ""}
       <div class="field"><label>Amount Due</label><div style="font-size:20px;font-weight:800" id="fdDue">${money(due)}</div>
         <div style="font-size:12px;color:var(--muted)">Commercial 50kg lines are billed later in 50kg Commercial Billing, as usual.</div></div>
       <div class="field"><label>Payments collected (split payments supported)</label>
@@ -1090,7 +1134,7 @@ async function renderForDelivery(c) {
       document.getElementById("fdAddPay").addEventListener("click", () => addRow());
       document.getElementById("fdWht").addEventListener("change", e => {
         const prev = due;
-        due = e.target.checked ? wht(o.total) : o.total;
+        due = e.target.checked ? wht(base) : base;
         document.getElementById("fdDue").textContent = money(due);
         const amts = payRows.querySelectorAll(".payAmount");
         if (amts.length === 1 && Math.abs((parseFloat(amts[0].value) || 0) - prev) < 0.005) amts[0].value = due;
@@ -1177,6 +1221,7 @@ function printDeliveryReceipt(result) {
       <thead><tr><th style="width:44px">Qty</th><th style="width:40px">Unit</th><th>Description</th>${noAmounts ? "" : `<th style="width:84px">Unit Price</th><th style="width:94px">Amount</th>`}</tr></thead>
       <tbody>${lineRows.join("")}</tbody>
       ${noAmounts ? `<tfoot><tr><td class="c"><b>${totalQty}</b></td><td colspan="2">Total quantity</td></tr></tfoot>` : `<tfoot>
+        ${sale.cashback > 0 ? `<tr><td></td><td colspan="3" class="r">Less: cashback</td><td class="r">&minus;${money(sale.cashback)}</td></tr>` : ""}
         <tr><td class="c"><b>${totalQty}</b></td><td colspan="3" class="r">Total amount</td><td class="r"><b>${money(sale.total)}</b></td></tr>
         ${sale.withholding_tax > 0 ? `<tr><td colspan="4" class="r">Less: 1% withholding tax</td><td class="r">${money(sale.withholding_tax)}</td></tr>` : ""}
         <tr><td colspan="4" class="r">Less: amount paid</td><td class="r">${money(sale.paid)}</td></tr>
@@ -1969,7 +2014,8 @@ window.viewSale = async (id) => {
     </tbody></table></div>
     <div style="margin-top:10px">
       <div class="cart-total-row"><span>Subtotal</span><span>${money(sale.subtotal)}</span></div>
-      <div class="cart-total-row"><span>Discount</span><span>${money(sale.discount)}</span></div>
+      <div class="cart-total-row"><span>Discount</span><span>${money(sale.discount - (sale.cashback || 0))}</span></div>
+      ${sale.cashback > 0 ? `<div class="cart-total-row"><span>\u{1F381} Cashback</span><span>&minus;${money(sale.cashback)}</span></div>` : ""}
       <div class="cart-total-row grand"><span>Total</span><span>${money(sale.total)}</span></div>
       ${sale.withholding_tax > 0 ? `<div class="cart-total-row"><span>Less 1% withholding tax</span><span>&minus;${money(sale.withholding_tax)}</span></div>
       <div class="cart-total-row grand"><span>Amount Due</span><span>${money(sale.total - sale.withholding_tax)}</span></div>` : ""}
@@ -5230,6 +5276,7 @@ async function renderRoles(c) {
       delivery_schedule: "Delivery Schedule (calendar of booked-order deliveries and truck loads)",
       expense_funds: "Expense Funds (release funds to employees, review expenses & replenishments)",
       expense_sub_release: "Expense Fund: release from own fund to other employees (e.g. Supervisor)",
+      cashback: "Cashback (MRTO / ERTO / Solus monthly cashback: balances, report, corrections)",
     };
     openModal(`${locked ? "View" : "Edit"} Modules — ${name}`, `
       ${locked ? `<p style="color:var(--muted);font-size:13px">${name === "OPERATION_HEAD" ? "Operation Head always has full access to every module (everything except the System Reset)" : "Admin always has full access to every module"} — this can't be changed.</p>` : ""}
