@@ -3,7 +3,25 @@ from werkzeug.security import generate_password_hash
 from db import get_db, init_db
 
 
-def run():
+# (username, password, name, role, location name)
+SEED_USERS = [
+    ("admin", "ChangeMe123!", "System Administrator", "ADMIN", None),
+    ("mgarcia", "Manager123!", "Manuel Garcia", "MANAGER", None),
+    ("otaker", "Order123!", "Olivia Taker", "ORDER_TAKER", None),
+    ("jsoliven", "Attendant123!", "Juana Soliven", "ATTENDANT", "Soliven Showroom"),
+    ("mmadamba", "Attendant123!", "Mario Madamba", "ATTENDANT", "Madamba Warehouse"),
+    ("pdispatch", "Dispatch123!", "Pedro Reyes", "DISPATCHER", "Madamba Warehouse"),
+    ("aaccounting", "Accounting123!", "Ana Cruz", "ACCOUNTING", None),
+    ("opshead", "OpsHead123!", "Oscar Santos", "OPERATION_HEAD", None),
+    ("supervisor", "Supervisor123!", "Sofia Ramos", "SUPERVISOR", "Madamba Warehouse"),
+]
+# Only in the practice (demo) system, so every role can be tried.
+DEMO_EXTRA_USERS = [
+    ("driver", "Driver123!", "Dante Driver", "DELIVERY_DRIVER", "Madamba Warehouse"),
+]
+
+
+def run(demo=False):
     init_db()
     conn = get_db()
 
@@ -47,21 +65,10 @@ def run():
                 (loc[lname], prod[sku], qty, "INBOUND", "SEED-INITIAL", "Initial seed stock"),
             )
 
-    users = [
-        ("admin", "ChangeMe123!", "System Administrator", "ADMIN", None),
-        ("mgarcia", "Manager123!", "Manuel Garcia", "MANAGER", None),
-        ("otaker", "Order123!", "Olivia Taker", "ORDER_TAKER", None),
-        ("jsoliven", "Attendant123!", "Juana Soliven", "ATTENDANT", loc["Soliven Showroom"]),
-        ("mmadamba", "Attendant123!", "Mario Madamba", "ATTENDANT", loc["Madamba Warehouse"]),
-        ("pdispatch", "Dispatch123!", "Pedro Reyes", "DISPATCHER", loc["Madamba Warehouse"]),
-        ("aaccounting", "Accounting123!", "Ana Cruz", "ACCOUNTING", None),
-        ("opshead", "OpsHead123!", "Oscar Santos", "OPERATION_HEAD", None),
-        ("supervisor", "Supervisor123!", "Sofia Ramos", "SUPERVISOR", loc["Madamba Warehouse"]),
-    ]
-    for uname, pw, name, role, lid in users:
+    for uname, pw, name, role, lname in SEED_USERS + (DEMO_EXTRA_USERS if demo else []):
         conn.execute(
             "INSERT INTO users (username, password_hash, name, role, location_id) VALUES (?,?,?,?,?)",
-            (uname, generate_password_hash(pw), name, role, lid),
+            (uname, generate_password_hash(pw), name, role, loc.get(lname)),
         )
 
     customers = [
