@@ -53,6 +53,16 @@ model maps cleanly onto Postgres+Prisma if/when you want to migrate.
     total by default (editable; 0 = don't release now), so the fund is back to its full amount. The summary then
     shows the rejected amount, the replenishment and the **new balance**. Nobody can review their own request
     (except the Admin account).
+  - **Release from own fund (e.g. Supervisor).** A fund holder whose role has *Expense Fund: release from own fund to
+    other employees* (given to **Supervisor** by default) gets **🤝 Release to Employee** in My Expense Fund: it moves
+    part of **their own balance** to another employee (never more than they hold), and their balance goes down by
+    that amount. The employee confirms receipt (*from Sofia Ramos*) and records their own expenses with receipts.
+    **Released to employees** lists each one with what they still hold and what is not yet liquidated; **View** opens
+    their fund (view only, receipts included) and **↩ Cash returned to me** puts unused cash back on the giver's
+    fund. The giver can cancel a release only while it is not yet confirmed. The Replenishment Summary and Statement
+    show *Released to other employees* / *Cash returned by those employees*; Accounting's summary shows *Released
+    to others* per employee and *Released by / Returned to Accounting* totals (money passed between employees is not
+    counted twice).
   - Accountability: every release, confirmation, expense, attachment, submission, review and cancel is in the
     Audit Log; nothing is deleted (cancel with a reason). An expense can only be cancelled before it is submitted;
     a request can be withdrawn before it is reviewed (its expenses go back to *not yet submitted*).

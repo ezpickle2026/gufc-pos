@@ -669,6 +669,7 @@ CREATE TABLE IF NOT EXISTS expense_fund_txns (
     location_id INTEGER REFERENCES locations(id),
     txn_type TEXT NOT NULL CHECK(txn_type IN ('RELEASE','RETURN')),
     amount REAL NOT NULL,
+    source_user_id INTEGER REFERENCES users(id),
     method TEXT,
     reference TEXT,
     purpose TEXT,
@@ -773,7 +774,7 @@ MODULE_KEYS = [
     "eod_report", "receivables_summary", "customer_growth",
     "stock_import", "sales_targets", "driver_deliveries", "delivery_assign",
     "client_pin", "client_map", "remittances", "delivery_schedule",
-    "expense_funds",
+    "expense_funds", "expense_sub_release",
 ]
 
 # Roles with Admin-level access. OPERATION_HEAD can do everything Admin can
@@ -812,7 +813,7 @@ DEFAULT_ROLE_PERMISSIONS = {
     ],
     "SUPERVISOR": [
         "dashboard", "sales", "inventory", "stock_import", "staff_schedule", "incident_reports",
-        "delivery_assign", "booked_orders", "transfers", "delivery_schedule",
+        "delivery_assign", "booked_orders", "transfers", "delivery_schedule", "expense_sub_release",
     ],
     "DELIVERY_DRIVER": ["driver_deliveries", "client_pin"],
 }
@@ -1439,6 +1440,23 @@ def migrate_schema():
     conn.execute("CREATE INDEX IF NOT EXISTS idx_ef_txn_user ON expense_fund_txns(user_id, txn_date)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_expenses_user ON expenses(user_id, expense_date)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_expense_att ON expense_attachments(expense_id)")
+    conn.commit()
+
+    # 44. Expense Fund: a fund holder (e.g. a Supervisor) releases part of
+    #     their own fund to another employee. source_user_id = whose fund it
+    #     came from (NULL = from Accounting / the company). On a RETURN it is
+    #     who got the cash back. Module given by default to Supervisor.
+    if not _column_exists(conn, "expense_fund_txns", "source_user_id"):
+        conn.execute("ALTER TABLE expense_fund_txns ADD COLUMN source_user_id INTEGER REFERENCES users(id)")
+    for col in ("given_out", "given_back"):
+        if not _column_exists(conn, "expense_replenishments", col):
+            conn.execute(f"ALTER TABLE expense_replenishments ADD COLUMN {col} REAL NOT NULL DEFAULT 0")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_ef_txn_source ON expense_fund_txns(source_user_id)")
+    MIGRATION_KEY = "expense_sub_release_module"
+    if not conn.execute("SELECT 1 FROM schema_migrations WHERE migration_key=?", (MIGRATION_KEY,)).fetchone():
+        if conn.execute("SELECT 1 FROM roles WHERE name='SUPERVISOR'").fetchone():
+            conn.execute("INSERT OR IGNORE INTO role_permissions (role_name, module_key) VALUES ('SUPERVISOR', 'expense_sub_release')")
+        conn.execute("INSERT INTO schema_migrations (migration_key) VALUES (?)", (MIGRATION_KEY,))
     conn.commit()
 
     conn.close()
