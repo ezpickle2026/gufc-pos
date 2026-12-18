@@ -11026,7 +11026,9 @@ def cancel_memo(mid):
 #                 edited after the month was credited)
 #   APPLIED     - used as a discount on a sale
 #   REVERSAL    + given back when that sale is voided / edited
-#   MANUAL      +/- correction by Accounting (reason required)
+#   MANUAL      +/- correction by Accounting (reason required); with
+#                 opening=1 it is the customer's beginning balance, entered
+#                 once per customer by Accounting or the System Admin only
 # A month is credited automatically the first time the system is used after
 # it ends (or with "Credit now" on the Cashback page). Voids and edits of a
 # sale in a credited month recount that customer's month right away.
@@ -11041,6 +11043,7 @@ CASHBACK_DEFAULTS = {
     "start_month": None,    # first month that earns (YYYY-MM); set on first use
 }
 CASHBACK_VIEW_ROLES = ("ADMIN", "MANAGER", "ACCOUNTING")
+CASHBACK_OPENING_ROLES = ("ADMIN", "ACCOUNTING")  # beginning balance: System Admin and Accounting only
 
 
 def _cb_local_now():
@@ -11435,9 +11438,10 @@ def build_cashback_report(conn, month, category="", q=""):
     start, end = f"{month}-01", f"{_cb_next_month(month)}-01"
     tanks = _cb_month_tanks(conn, settings, month)
     moves = {}
-    for r in conn.execute("""SELECT customer_id, type, SUM(amount) a FROM cashback_ledger
-                             WHERE entry_date >= ? AND entry_date < ? GROUP BY customer_id, type""", (start, end)):
-        moves.setdefault(r["customer_id"], {})[r["type"]] = round(r["a"] or 0, 2)
+    for r in conn.execute("""SELECT customer_id, CASE WHEN opening=1 THEN 'OPENING' ELSE type END t, SUM(amount) a
+                             FROM cashback_ledger WHERE entry_date >= ? AND entry_date < ?
+                             GROUP BY customer_id, t""", (start, end)):
+        moves.setdefault(r["customer_id"], {})[r["t"]] = round(r["a"] or 0, 2)
     begin = {r["customer_id"]: round(r["b"] or 0, 2) for r in conn.execute(
         "SELECT customer_id, SUM(amount) b FROM cashback_ledger WHERE entry_date < ? GROUP BY customer_id", (start,))}
     orders = {r["customer_id"]: r["n"] for r in conn.execute(
@@ -11456,7 +11460,7 @@ def build_cashback_report(conn, month, category="", q=""):
             continue
         if q and q.lower() not in " ".join(str(c[k] or "") for k in ("account_no", "name", "business_name")).lower():
             continue
-        b = begin.get(cid, 0.0)
+        b = round(begin.get(cid, 0.0) + mv.get("OPENING", 0.0), 2)  # beginning balance entered this month counts here
         credited = round(mv.get("EARNED", 0) + mv.get("ADJUSTMENT", 0), 2)
         used = round(-mv.get("APPLIED", 0), 2)
         returned = mv.get("REVERSAL", 0.0)
@@ -11562,8 +11566,11 @@ def build_cashback_statement(conn, cid, date_from=None, date_to=None):
         hist.append({"period": r["period"], "label": _cb_month_label(r["period"]), "tanks": r["tanks"],
                      "rate": r["rate"], "amount": round(r["a"] or 0, 2)})
     nxt = _cb_next_tier(settings, tanks)
+    opening = conn.execute("""SELECT l.entry_date, l.amount, l.notes, u.name created_by_name FROM cashback_ledger l
+                             LEFT JOIN users u ON u.id=l.created_by WHERE l.customer_id=? AND l.opening=1""", (cid,)).fetchone()
     return {"customer": {k: cust[k] for k in ("id", "account_no", "name", "business_name", "category", "address")},
             "eligible": _cb_eligible(settings, cust), "beginning": beginning, "entries": entries,
+            "opening": dict(opening) if opening else None,
             "ending": bal, "balance_now": cashback_balance(conn, cid), "apply_rate": _cb_apply_rate(conn, settings, cid),
             "month": month, "month_label": _cb_month_label(month), "month_tanks": tanks,
             "month_rate": _cb_rate_for(settings, tanks), "month_earned": round(tanks * _cb_rate_for(settings, tanks), 2),
@@ -11601,7 +11608,7 @@ def cashback_statement_export(cid):
     h = ["Date", "Type", "Month", "Sale #", "Details", "Credit", "Used", "Balance"]
     rows = [("", "Beginning balance", "", "", "", "", "", data["beginning"])]
     for e in data["entries"]:
-        rows.append((e["entry_date"], CB_TYPE_LABEL.get(e["type"], e["type"]), e["period"], e["sale_no"] or "",
+        rows.append((e["entry_date"], "Beginning balance (entered)" if e.get("opening") else CB_TYPE_LABEL.get(e["type"], e["type"]), e["period"], e["sale_no"] or "",
                      e["notes"] or "", e["amount"] if e["amount"] > 0 else "", -e["amount"] if e["amount"] < 0 else "",
                      e["balance"]))
     rows.append(("TOTAL", "Ending balance", "", "", "", "", "", data["ending"]))
@@ -11644,6 +11651,56 @@ def cashback_manual_entry(cid):
               f"{cust['name']} ({cust['account_no']}): cashback {'+' if amount > 0 else ''}{amount:,.2f} on {day} "
               f"(balance {bal:,.2f} -> {bal + amount:,.2f}). Reason: {reason}")
         conn.commit()
+    except LookupError as e:
+        conn.close()
+        return jsonify(error=str(e)), 404
+    except ValueError as e:
+        conn.close()
+        return jsonify(error=str(e)), 400
+    conn.close()
+    return jsonify(ok=True)
+
+
+@app.post("/api/cashback/customers/<int:cid>/opening")
+@login_required
+def cashback_opening_balance(cid):
+    """The customer's cashback beginning balance (e.g. carried over from
+    before the system). Once per customer, System Admin and Accounting only;
+    a mistake afterwards is fixed with a Correction."""
+    u = session["user"]
+    if u["role"] not in CASHBACK_OPENING_ROLES:
+        return jsonify(error="Only Accounting or the System Admin can enter the beginning balance"), 403
+    d = request.get_json(force=True) or {}
+    conn = get_db()
+    try:
+        cust = conn.execute("SELECT * FROM customers WHERE id=?", (cid,)).fetchone()
+        if not cust:
+            raise LookupError("Not found")
+        had = conn.execute("SELECT entry_date, amount FROM cashback_ledger WHERE customer_id=? AND opening=1",
+                           (cid,)).fetchone()
+        if had:
+            raise ValueError(f"The beginning balance was already entered ({had['amount']:,.2f} on {had['entry_date']}). "
+                             "It can only be entered once — use a Correction to fix it.")
+        amount = round(_num(d.get("amount"), "Amount"), 2)
+        if amount < 0.01:
+            raise ValueError("Amount must be more than zero")
+        day = _memo_clean_date(d.get("date"))
+        if not day:
+            raise ValueError("Date must be YYYY-MM-DD")
+        if day > _cb_local_now().date().isoformat():
+            raise ValueError("The date cannot be in the future")
+        note = (d.get("notes") or "").strip()[:300]
+        bal = cashback_balance(conn, cid)
+        conn.execute("""INSERT INTO cashback_ledger (customer_id, entry_date, period, type, amount, notes, created_by, opening)
+                        VALUES (?,?,?,?,?,?,?,1)""",
+                     (cid, day, day[:7], "MANUAL", amount, "Beginning balance" + (f": {note}" if note else ""), u["id"]))
+        audit(conn, "OPENING", "CASHBACK", cid,
+              f"{cust['name']} ({cust['account_no']}): cashback beginning balance {amount:,.2f} as of {day} "
+              f"(balance {bal:,.2f} -> {bal + amount:,.2f})" + (f". Notes: {note}" if note else ""))
+        conn.commit()
+    except sqlite3.IntegrityError:
+        conn.close()
+        return jsonify(error="The beginning balance was already entered for this customer"), 400
     except LookupError as e:
         conn.close()
         return jsonify(error=str(e)), 404
