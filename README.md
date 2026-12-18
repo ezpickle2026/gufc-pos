@@ -33,7 +33,7 @@ model maps cleanly onto Postgres+Prisma if/when you want to migrate.
 ## What's new in this update
 
 - **Monthly Cashback for MRTO, ERTO and Solus customers (applied as a discount on their next orders).**
-  - Tanks bought in a month earn a cashback **per tank** by tier: **51–150 tanks = ₱20/tank, 151–250 = ₱40/tank,
+  - Tanks bought in a month earn a cashback **per 11kg tank** by tier: **51–150 tanks = ₱20/tank, 151–250 = ₱40/tank,
     251 and above = ₱60/tank** (e.g. 151 tanks in December = 151 × ₱40 = ₱6,040). Only completed, non-voided sales count.
   - On the **1st of the next month** the month is credited automatically to each customer's **cashback balance**
     (or press *Credit this month now* on the Cashback page). The balance is then **divided across their orders**: each
@@ -52,7 +52,7 @@ model maps cleanly onto Postgres+Prisma if/when you want to migrate.
     on, with running balance (date range, Excel / PDF / Print), and **± Correction** (e.g. balance paid out in cash,
     reason required, in the Audit Log). Nothing is deleted.
   - **⚙ Settings** (Admin / Manager): on/off, categories (default MRTO, ERTO, Solus), the tiers, which tanks count
-    (default every cylinder product) and the first month counted (default the month the update was installed).
+    (default **11kg only** — 50kg and Sakto 1.4kg don't count) and the first month counted (default the month the update was installed).
 
 - **Memorandum (printable, on the company letterhead).**
   - New page **Memorandum** under *Reports & Admin* — only **Accounting, Manager and Admin** (Operation Head too, as it
