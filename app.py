@@ -3283,6 +3283,7 @@ def _expand_package(conn, it, lock):
 
 # Child tables first so foreign keys never block a delete.
 RESET_TRANSACTION_TABLES = [
+    "expense_attachments", "expenses", "expense_replenishments", "expense_fund_txns",
     "remittance_lines", "remittances", "cheques", "bank_deposits", "cash_transactions",
     "pending_sales", "payments", "receivables", "sale_items",
     "commercial_delivery_cylinders", "commercial_pullouts", "commercial_deliveries",
@@ -9816,6 +9817,757 @@ def employee_kpi():
     rows = conn.execute(sql, params).fetchall()
     conn.close()
     return jsonify([dict(r) for r in rows])
+
+
+# ---------------------------------------------------------------- expense fund
+# Accounting releases a fund (cash advance / revolving fund) to any employee
+# who has a login. The employee records every expense with the receipt or a
+# photo of it attached (required), then submits them for replenishment. The
+# Replenishment Summary is generated automatically: Beginning balance + funds
+# received - cash returned - expenses = balance. Accounting approves / rejects
+# each expense (a rejected expense goes back on the employee's balance) and
+# releases the replenishment. Nothing is deleted: cancel with a reason.
+
+EXPENSE_FINANCE_ROLES = ("ADMIN", "OPERATION_HEAD", "MANAGER", "ACCOUNTING")
+EXPENSE_CATEGORIES = [
+    "Fuel", "Toll / Parking", "Transportation / Fare", "Meals", "Repairs & Maintenance",
+    "Vehicle Parts", "Office Supplies", "Utilities", "Delivery / Hauling", "Permits & Fees",
+    "Communication / Load", "Representation", "Others",
+]
+EXPENSE_FUND_METHODS = ["Cash", "GCash", "Bank Transfer", "Cheque", "Others"]
+EXPENSE_ALLOWED_EXT = {"png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "pdf"}
+EXPENSE_EXT_MIME = {
+    "png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "gif": "image/gif",
+    "webp": "image/webp", "heic": "image/heic", "heif": "image/heif", "pdf": "application/pdf",
+}
+EXPENSE_MAX_FILE = 10 * 1024 * 1024
+EXPENSE_MAX_FILES = 8
+# Expenses that count against the fund (a rejected or cancelled one doesn't).
+EXPENSE_LIVE_STATUSES = ("PENDING", "SUBMITTED", "APPROVED")
+
+
+def _is_expense_finance(conn, u):
+    return u["role"] in EXPENSE_FINANCE_ROLES or has_module_access(conn, u["role"], "expense_funds")
+
+
+def _expense_finance_required(fn):
+    @functools.wraps(fn)
+    def wrapper(*a, **kw):
+        if "user" not in session:
+            return jsonify(error="Not authenticated"), 401
+        conn = get_db()
+        ok = _is_expense_finance(conn, session["user"])
+        conn.close()
+        if not ok:
+            return jsonify(error="Forbidden: only Accounting / Manager / Admin can do this"), 403
+        return fn(*a, **kw)
+    return wrapper
+
+
+def _ef_money(v, field="amount"):
+    try:
+        v = round(float(v), 2)
+    except (TypeError, ValueError):
+        raise ValueError(f"{field} must be a number")
+    if v <= 0:
+        raise ValueError(f"{field} must be greater than zero")
+    return v
+
+
+def _ef_date(v, field, default_today=True):
+    if not v and default_today:
+        return datetime.now().strftime("%Y-%m-%d")
+    d = _parse_date(v, field)
+    if d > datetime.now().date():
+        raise ValueError(f"{field} can't be in the future")
+    return str(d)
+
+
+def _ef_totals(conn, user_ids=None, date_from=None, date_to=None):
+    """Per user: funds received, cash returned, expenses (live) for dates in
+    [date_from, date_to] (None = unbounded). Returns {user_id: {...}}."""
+    out = {}
+
+    def where(col):
+        conds, params = [], []
+        if user_ids is not None:
+            if not user_ids:
+                return " AND 0", []
+            conds.append(f"user_id IN ({','.join('?' * len(user_ids))})")
+            params += list(user_ids)
+        if date_from:
+            conds.append(f"{col} >= ?"); params.append(date_from)
+        if date_to:
+            conds.append(f"{col} <= ?"); params.append(date_to)
+        return ("".join(" AND " + c for c in conds)), params
+
+    def slot(uid):
+        return out.setdefault(uid, {"received": 0.0, "returned": 0.0, "expenses": 0.0})
+
+    w, p = where("txn_date")
+    for r in conn.execute(
+            f"""SELECT user_id, txn_type, COALESCE(SUM(amount),0) amt FROM expense_fund_txns
+                WHERE status='POSTED'{w} GROUP BY user_id, txn_type""", p):
+        slot(r["user_id"])["received" if r["txn_type"] == "RELEASE" else "returned"] += r["amt"]
+    w, p = where("expense_date")
+    for r in conn.execute(
+            f"""SELECT user_id, COALESCE(SUM(amount),0) amt FROM expenses
+                WHERE status IN ('PENDING','SUBMITTED','APPROVED'){w} GROUP BY user_id""", p):
+        slot(r["user_id"])["expenses"] += r["amt"]
+    for v in out.values():
+        for k in v:
+            v[k] = round(v[k], 2)
+    return out
+
+
+def _ef_day_before(d):
+    return str(_parse_date(d, "date") - timedelta(days=1))
+
+
+def _ef_statement(conn, user_id, date_from, date_to):
+    """Beginning balance, movements in the period and ending balance."""
+    zero = {"received": 0.0, "returned": 0.0, "expenses": 0.0}
+    before = _ef_totals(conn, [user_id], None, _ef_day_before(date_from)).get(user_id, zero) if date_from else zero
+    inper = _ef_totals(conn, [user_id], date_from, date_to).get(user_id, zero)
+    beginning = round(before["received"] - before["returned"] - before["expenses"], 2)
+    ending = round(beginning + inper["received"] - inper["returned"] - inper["expenses"], 2)
+    return {"beginning_balance": beginning, "funds_received": inper["received"], "cash_returned": inper["returned"],
+            "total_expense": inper["expenses"], "ending_balance": ending}
+
+
+def _ef_user(conn, user_id):
+    return conn.execute(
+        """SELECT u.id, u.name, u.role, u.location_id, l.name location_name FROM users u
+           LEFT JOIN locations l ON l.id=u.location_id WHERE u.id=?""", (user_id,)).fetchone()
+
+
+def _ef_target_user(conn, u, requested):
+    """The employee whose fund is being looked at / recorded for: yourself, or
+    (Accounting / Manager / Admin) anyone."""
+    if requested and int(requested) != u["id"]:
+        if not _is_expense_finance(conn, u):
+            return None, (jsonify(error="Forbidden: you can only see your own expense fund"), 403)
+        target = _ef_user(conn, int(requested))
+        if not target:
+            return None, (jsonify(error="Employee not found"), 404)
+        return target, None
+    return _ef_user(conn, u["id"]), None
+
+
+def _ef_attachments_for(conn, expense_ids):
+    if not expense_ids:
+        return {}
+    rows = conn.execute(
+        f"""SELECT id, expense_id, filename, mimetype, size_bytes, uploaded_at FROM expense_attachments
+            WHERE expense_id IN ({','.join('?' * len(expense_ids))}) ORDER BY id""", list(expense_ids)).fetchall()
+    out = {}
+    for r in rows:
+        out.setdefault(r["expense_id"], []).append(dict(r))
+    return out
+
+
+EXPENSE_SELECT = """SELECT e.*, u.name employee_name, l.name location_name, rb.name recorded_by_name,
+                           rv.name reviewed_by_name, rp.rep_no
+                    FROM expenses e JOIN users u ON u.id=e.user_id
+                    LEFT JOIN locations l ON l.id=e.location_id
+                    LEFT JOIN users rb ON rb.id=e.recorded_by
+                    LEFT JOIN users rv ON rv.id=e.reviewed_by
+                    LEFT JOIN expense_replenishments rp ON rp.id=e.replenishment_id"""
+
+EF_TXN_SELECT = """SELECT t.*, u.name employee_name, l.name location_name, rb.name recorded_by_name,
+                          cb.name cancelled_by_name, rp.rep_no
+                   FROM expense_fund_txns t JOIN users u ON u.id=t.user_id
+                   LEFT JOIN locations l ON l.id=t.location_id
+                   LEFT JOIN users rb ON rb.id=t.recorded_by
+                   LEFT JOIN users cb ON cb.id=t.cancelled_by
+                   LEFT JOIN expense_replenishments rp ON rp.id=t.replenishment_id"""
+
+
+def _ef_expense_rows(conn, where, params):
+    rows = [dict(r) for r in conn.execute(EXPENSE_SELECT + " WHERE " + where + " ORDER BY e.expense_date DESC, e.id DESC", params)]
+    atts = _ef_attachments_for(conn, [r["id"] for r in rows])
+    for r in rows:
+        r["attachments"] = atts.get(r["id"], [])
+    return rows
+
+
+@app.get("/api/expense-funds/options")
+@login_required
+def expense_fund_options():
+    conn = get_db()
+    u = session["user"]
+    finance = _is_expense_finance(conn, u)
+    employees = []
+    if finance:
+        employees = [dict(r) for r in conn.execute(
+            """SELECT u.id, u.name, u.role, u.location_id, l.name location_name FROM users u
+               LEFT JOIN locations l ON l.id=u.location_id WHERE u.active=1 ORDER BY u.name""")]
+    conn.close()
+    return jsonify(categories=EXPENSE_CATEGORIES, methods=EXPENSE_FUND_METHODS, is_finance=finance,
+                   employees=employees, allowed_ext=sorted(EXPENSE_ALLOWED_EXT), max_files=EXPENSE_MAX_FILES)
+
+
+@app.get("/api/expense-funds/account")
+@login_required
+def expense_fund_account():
+    """One employee's fund: balance, statement for the period, funds, expenses
+    and replenishment requests. Yourself, or anyone for Accounting."""
+    u = session["user"]
+    conn = get_db()
+    target, err = _ef_target_user(conn, u, request.args.get("user_id"))
+    if err:
+        conn.close()
+        return err
+    uid = target["id"]
+    try:
+        date_from = str(_parse_date(request.args["from"], "from")) if request.args.get("from") else None
+        date_to = str(_parse_date(request.args["to"], "to")) if request.args.get("to") else None
+    except ValueError as e:
+        conn.close()
+        return jsonify(error=str(e)), 400
+    overall = _ef_statement(conn, uid, None, None)
+    statement = _ef_statement(conn, uid, date_from, date_to)
+    tw, tp = "t.user_id=?", [uid]
+    ew, ep = "e.user_id=?", [uid]
+    if date_from:
+        tw += " AND t.txn_date>=?"; tp.append(date_from)
+        ew += " AND e.expense_date>=?"; ep.append(date_from)
+    if date_to:
+        tw += " AND t.txn_date<=?"; tp.append(date_to)
+        ew += " AND e.expense_date<=?"; ep.append(date_to)
+    txns = [dict(r) for r in conn.execute(EF_TXN_SELECT + " WHERE " + tw + " ORDER BY t.txn_date DESC, t.id DESC", tp)]
+    # Unreplenished expenses are always shown, whatever the period.
+    expenses = _ef_expense_rows(conn, f"({ew}) OR (e.user_id=? AND e.status IN ('PENDING','SUBMITTED'))", ep + [uid])
+    reps = [dict(r) for r in conn.execute(
+        """SELECT r.*, rv.name reviewed_by_name FROM expense_replenishments r
+           LEFT JOIN users rv ON rv.id=r.reviewed_by WHERE r.user_id=? ORDER BY r.id DESC LIMIT 50""", (uid,))]
+    pending = conn.execute(
+        "SELECT COUNT(*) c, COALESCE(SUM(amount),0) amt FROM expenses WHERE user_id=? AND status='PENDING'", (uid,)).fetchone()
+    unconfirmed = conn.execute(
+        """SELECT COUNT(*) c, COALESCE(SUM(amount),0) amt FROM expense_fund_txns
+           WHERE user_id=? AND status='POSTED' AND txn_type='RELEASE' AND acknowledged_at IS NULL""", (uid,)).fetchone()
+    conn.close()
+    return jsonify(employee=dict(target), balance=overall["ending_balance"], overall=overall, statement=statement,
+                   period={"from": date_from, "to": date_to}, txns=txns, expenses=expenses, replenishments=reps,
+                   pending_count=pending["c"], pending_amount=round(pending["amt"], 2),
+                   unconfirmed_count=unconfirmed["c"], unconfirmed_amount=round(unconfirmed["amt"], 2))
+
+
+@app.get("/api/expense-funds/summary")
+@_expense_finance_required
+def expense_fund_summary():
+    """Every employee with a fund: beginning balance, funds received, returned,
+    expenses and ending balance for the period, plus what is waiting."""
+    try:
+        date_from = str(_parse_date(request.args["from"], "from")) if request.args.get("from") else None
+        date_to = str(_parse_date(request.args["to"], "to")) if request.args.get("to") else None
+    except ValueError as e:
+        return jsonify(error=str(e)), 400
+    location_id = request.args.get("location_id", type=int)
+    conn = get_db()
+    before = _ef_totals(conn, None, None, _ef_day_before(date_from)) if date_from else {}
+    inper = _ef_totals(conn, None, date_from, date_to)
+    uids = set(before) | set(inper)
+    waiting = {r["user_id"]: dict(r) for r in conn.execute(
+        """SELECT user_id, SUM(status='PENDING') pending_count, SUM(CASE WHEN status='PENDING' THEN amount ELSE 0 END) pending_amount,
+                  SUM(status='SUBMITTED') submitted_count, SUM(CASE WHEN status='SUBMITTED' THEN amount ELSE 0 END) submitted_amount
+           FROM expenses GROUP BY user_id""")}
+    unconf = {r["user_id"]: r["c"] for r in conn.execute(
+        """SELECT user_id, COUNT(*) c FROM expense_fund_txns WHERE status='POSTED' AND txn_type='RELEASE'
+           AND acknowledged_at IS NULL GROUP BY user_id""")}
+    users = {r["id"]: r for r in conn.execute(
+        "SELECT u.id, u.name, u.role, u.active, u.location_id, l.name location_name FROM users u LEFT JOIN locations l ON l.id=u.location_id")}
+    zero = {"received": 0.0, "returned": 0.0, "expenses": 0.0}
+    rows = []
+    for uid in uids:
+        us = users.get(uid)
+        if not us or (location_id and us["location_id"] != location_id):
+            continue
+        b, p = before.get(uid, zero), inper.get(uid, zero)
+        beginning = round(b["received"] - b["returned"] - b["expenses"], 2)
+        w = waiting.get(uid, {})
+        rows.append({
+            "user_id": uid, "name": us["name"], "role": us["role"], "active": us["active"],
+            "location_name": us["location_name"], "beginning_balance": beginning,
+            "funds_received": p["received"], "cash_returned": p["returned"], "total_expense": p["expenses"],
+            "ending_balance": round(beginning + p["received"] - p["returned"] - p["expenses"], 2),
+            "pending_count": w.get("pending_count") or 0, "pending_amount": round(w.get("pending_amount") or 0, 2),
+            "submitted_count": w.get("submitted_count") or 0, "submitted_amount": round(w.get("submitted_amount") or 0, 2),
+            "unconfirmed_count": unconf.get(uid, 0),
+        })
+    rows.sort(key=lambda r: r["name"].lower())
+    tot = {k: round(sum(r[k] for r in rows), 2) for k in
+           ("beginning_balance", "funds_received", "cash_returned", "total_expense", "ending_balance",
+            "pending_amount", "submitted_amount")}
+    awaiting = conn.execute("SELECT COUNT(*) FROM expense_replenishments WHERE status='SUBMITTED'").fetchone()[0]
+    conn.close()
+    return jsonify(rows=rows, totals=tot, period={"from": date_from, "to": date_to}, awaiting_review=awaiting)
+
+
+@app.post("/api/expense-funds/txns")
+@_expense_finance_required
+def create_expense_fund_txn():
+    """Release a fund to an employee, or record cash they returned."""
+    d = request.get_json(force=True)
+    u = session["user"]
+    txn_type = (d.get("txn_type") or "RELEASE").upper()
+    if txn_type not in ("RELEASE", "RETURN"):
+        return jsonify(error="txn_type must be RELEASE or RETURN"), 400
+    try:
+        amount = _ef_money(d.get("amount"))
+        txn_date = _ef_date(d.get("txn_date"), "Date")
+    except ValueError as e:
+        return jsonify(error=str(e)), 400
+    conn = get_db()
+    target = _ef_user(conn, d.get("user_id") or 0)
+    if not target:
+        conn.close()
+        return jsonify(error="Choose the employee"), 400
+    purpose = (d.get("purpose") or "").strip()
+    if txn_type == "RELEASE" and not purpose:
+        conn.close()
+        return jsonify(error="Purpose is required (what the fund is for)"), 400
+    if txn_type == "RETURN":
+        bal = _ef_statement(conn, target["id"], None, None)["ending_balance"]
+        if amount > bal + 0.009:
+            conn.close()
+            return jsonify(error=f"{target['name']} only holds ₱{bal:,.2f} of the fund"), 400
+    prefix = "EFR" if txn_type == "RELEASE" else "EFT"
+    txn_no = next_number(conn, prefix, "expense_fund_txns", "txn_no")
+    cur = conn.execute(
+        """INSERT INTO expense_fund_txns (txn_no, txn_date, user_id, location_id, txn_type, amount, method,
+               reference, purpose, recorded_by) VALUES (?,?,?,?,?,?,?,?,?,?)""",
+        (txn_no, txn_date, target["id"], d.get("location_id") or target["location_id"], txn_type, amount,
+         d.get("method") or "Cash", (d.get("reference") or "").strip() or None, purpose or None, u["id"]))
+    audit(conn, "FUND_RELEASE" if txn_type == "RELEASE" else "FUND_RETURN", "EXPENSE_FUNDS", cur.lastrowid,
+          f"{txn_no} {target['name']} ₱{amount:,.2f} {purpose}".strip())
+    conn.commit()
+    conn.close()
+    return jsonify(id=cur.lastrowid, txn_no=txn_no), 201
+
+
+@app.post("/api/expense-funds/txns/<int:tid>/acknowledge")
+@login_required
+def acknowledge_expense_fund(tid):
+    """The employee confirms they received the fund."""
+    u = session["user"]
+    conn = get_db()
+    t = conn.execute("SELECT * FROM expense_fund_txns WHERE id=?", (tid,)).fetchone()
+    if not t or t["user_id"] != u["id"]:
+        conn.close()
+        return jsonify(error="Not found"), 404
+    if t["status"] != "POSTED" or t["txn_type"] != "RELEASE":
+        conn.close()
+        return jsonify(error="Nothing to confirm"), 400
+    if not t["acknowledged_at"]:
+        conn.execute("UPDATE expense_fund_txns SET acknowledged_at=datetime('now') WHERE id=?", (tid,))
+        audit(conn, "FUND_RECEIVED", "EXPENSE_FUNDS", tid, f"{t['txn_no']} ₱{t['amount']:,.2f} confirmed received")
+        conn.commit()
+    conn.close()
+    return jsonify(ok=True)
+
+
+@app.post("/api/expense-funds/txns/<int:tid>/cancel")
+@_expense_finance_required
+def cancel_expense_fund_txn(tid):
+    reason = ((request.get_json(silent=True) or {}).get("reason") or "").strip()
+    if not reason:
+        return jsonify(error="A reason is required"), 400
+    conn = get_db()
+    t = conn.execute("SELECT * FROM expense_fund_txns WHERE id=?", (tid,)).fetchone()
+    if not t:
+        conn.close()
+        return jsonify(error="Not found"), 404
+    if t["status"] != "POSTED":
+        conn.close()
+        return jsonify(error="Already cancelled"), 400
+    conn.execute("""UPDATE expense_fund_txns SET status='CANCELLED', cancelled_at=datetime('now'), cancelled_by=?,
+                    cancel_reason=? WHERE id=?""", (session["user"]["id"], reason, tid))
+    audit(conn, "CANCEL", "EXPENSE_FUNDS", tid, f"{t['txn_no']} ₱{t['amount']:,.2f}: {reason}")
+    conn.commit()
+    conn.close()
+    return jsonify(ok=True)
+
+
+def _ef_save_files(conn, expense_id, files, uploader_id):
+    saved, errors = [], []
+    for f in files:
+        filename = f.filename or "receipt"
+        ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+        if ext not in EXPENSE_ALLOWED_EXT:
+            errors.append(f"{filename}: only photos (JPG, PNG, ...) or PDF")
+            continue
+        data = f.read()
+        if not data:
+            errors.append(f"{filename}: empty file")
+            continue
+        if len(data) > EXPENSE_MAX_FILE:
+            errors.append(f"{filename}: larger than 10 MB")
+            continue
+        conn.execute(
+            """INSERT INTO expense_attachments (expense_id, filename, mimetype, size_bytes, file_data, uploaded_by)
+               VALUES (?,?,?,?,?,?)""",
+            (expense_id, filename[:255], EXPENSE_EXT_MIME.get(ext, "application/octet-stream"), len(data), data, uploader_id))
+        saved.append(filename)
+    return saved, errors
+
+
+@app.post("/api/expenses")
+@login_required
+def create_expense():
+    """Record an expense paid from the fund. Sent as a form (multipart) with
+    at least one receipt / photo in `files` — required."""
+    u = session["user"]
+    f = request.form
+    conn = get_db()
+    target, err = _ef_target_user(conn, u, f.get("user_id"))
+    if err:
+        conn.close()
+        return err
+    try:
+        amount = _ef_money(f.get("amount"))
+        expense_date = _ef_date(f.get("expense_date"), "Expense date")
+    except ValueError as e:
+        conn.close()
+        return jsonify(error=str(e)), 400
+    category = (f.get("category") or "").strip()
+    description = (f.get("description") or "").strip()
+    if not category:
+        conn.close()
+        return jsonify(error="Choose the category"), 400
+    if not description:
+        conn.close()
+        return jsonify(error="Description is required (what was bought / paid)"), 400
+    files = [x for x in request.files.getlist("files") if x and x.filename]
+    if not files:
+        conn.close()
+        return jsonify(error="Attach the receipt or a photo of it — required"), 400
+    if len(files) > EXPENSE_MAX_FILES:
+        conn.close()
+        return jsonify(error=f"At most {EXPENSE_MAX_FILES} files per expense"), 400
+    expense_no = next_number(conn, "EXP", "expenses", "expense_no")
+    cur = conn.execute(
+        """INSERT INTO expenses (expense_no, expense_date, user_id, location_id, category, payee, description,
+               receipt_no, amount, recorded_by) VALUES (?,?,?,?,?,?,?,?,?,?)""",
+        (expense_no, expense_date, target["id"], target["location_id"], category[:60],
+         (f.get("payee") or "").strip()[:120] or None, description[:500],
+         (f.get("receipt_no") or "").strip()[:60] or None, amount, u["id"]))
+    eid = cur.lastrowid
+    saved, errors = _ef_save_files(conn, eid, files, u["id"])
+    if not saved:
+        conn.rollback()
+        conn.close()
+        return jsonify(error="No valid receipt attached. " + "; ".join(errors)), 400
+    audit(conn, "CREATE", "EXPENSES", eid,
+          f"{expense_no} {target['name']} {category} ₱{amount:,.2f} ({len(saved)} receipt file(s))")
+    conn.commit()
+    conn.close()
+    return jsonify(id=eid, expense_no=expense_no, errors=errors), 201
+
+
+def _ef_can_touch_expense(conn, u, e):
+    return e["user_id"] == u["id"] or e["recorded_by"] == u["id"] or _is_expense_finance(conn, u)
+
+
+@app.post("/api/expenses/<int:eid>/attachments")
+@login_required
+def add_expense_attachments(eid):
+    u = session["user"]
+    conn = get_db()
+    e = conn.execute("SELECT * FROM expenses WHERE id=?", (eid,)).fetchone()
+    if not e or not _ef_can_touch_expense(conn, u, e):
+        conn.close()
+        return jsonify(error="Not found"), 404
+    if e["status"] not in ("PENDING", "SUBMITTED") and not _is_expense_finance(conn, u):
+        conn.close()
+        return jsonify(error="This expense has already been reviewed"), 400
+    files = [x for x in request.files.getlist("files") if x and x.filename]
+    have = conn.execute("SELECT COUNT(*) FROM expense_attachments WHERE expense_id=?", (eid,)).fetchone()[0]
+    if not files:
+        conn.close()
+        return jsonify(error="No files uploaded"), 400
+    if have + len(files) > EXPENSE_MAX_FILES:
+        conn.close()
+        return jsonify(error=f"At most {EXPENSE_MAX_FILES} files per expense"), 400
+    saved, errors = _ef_save_files(conn, eid, files, u["id"])
+    if saved:
+        audit(conn, "ATTACH", "EXPENSES", eid, f"{e['expense_no']}: {', '.join(saved)}")
+        conn.commit()
+    conn.close()
+    return jsonify(saved=saved, errors=errors), (201 if saved else 400)
+
+
+@app.get("/api/expense-attachments/<int:aid>")
+@login_required
+def download_expense_attachment(aid):
+    u = session["user"]
+    conn = get_db()
+    row = conn.execute(
+        """SELECT a.*, e.user_id, e.recorded_by FROM expense_attachments a JOIN expenses e ON e.id=a.expense_id
+           WHERE a.id=?""", (aid,)).fetchone()
+    if not row or not _ef_can_touch_expense(conn, u, row):
+        conn.close()
+        return jsonify(error="Not found"), 404
+    data, filename, mimetype = row["file_data"], row["filename"], row["mimetype"]
+    conn.close()
+    inline = mimetype.startswith("image/") or mimetype == "application/pdf"
+    safe_name = filename.replace('"', "").replace("\r", "").replace("\n", "")
+    return Response(data, mimetype=mimetype, headers={
+        "Content-Disposition": f'{"inline" if inline else "attachment"}; filename="{safe_name}"',
+        "Cache-Control": "private, max-age=3600"})
+
+
+@app.post("/api/expenses/<int:eid>/cancel")
+@login_required
+def cancel_expense(eid):
+    u = session["user"]
+    reason = ((request.get_json(silent=True) or {}).get("reason") or "").strip()
+    if not reason:
+        return jsonify(error="A reason is required"), 400
+    conn = get_db()
+    e = conn.execute("SELECT * FROM expenses WHERE id=?", (eid,)).fetchone()
+    if not e or not _ef_can_touch_expense(conn, u, e):
+        conn.close()
+        return jsonify(error="Not found"), 404
+    if e["status"] != "PENDING":
+        conn.close()
+        return jsonify(error="Only an expense not yet submitted for replenishment can be cancelled"
+                             " (cancel the replenishment request first)"), 400
+    conn.execute("""UPDATE expenses SET status='CANCELLED', cancelled_at=datetime('now'), cancelled_by=?, cancel_reason=?
+                    WHERE id=?""", (u["id"], reason, eid))
+    audit(conn, "CANCEL", "EXPENSES", eid, f"{e['expense_no']} ₱{e['amount']:,.2f}: {reason}")
+    conn.commit()
+    conn.close()
+    return jsonify(ok=True)
+
+
+def _ef_replenishment(conn, rid):
+    r = conn.execute(
+        """SELECT r.*, u.name employee_name, u.role employee_role, l.name location_name, sb.name submitted_by_name,
+                  rv.name reviewed_by_name, cb.name cancelled_by_name
+           FROM expense_replenishments r JOIN users u ON u.id=r.user_id
+           LEFT JOIN locations l ON l.id=r.location_id
+           LEFT JOIN users sb ON sb.id=r.submitted_by LEFT JOIN users rv ON rv.id=r.reviewed_by
+           LEFT JOIN users cb ON cb.id=r.cancelled_by WHERE r.id=?""", (rid,)).fetchone()
+    if not r:
+        return None
+    r = dict(r)
+    r["expenses"] = sorted(_ef_expense_rows(conn, "e.replenishment_id=?", [rid]),
+                           key=lambda e: (e["expense_date"], e["id"]))
+    # Auto-generated summary, as it stood when the request was submitted.
+    r["summary"] = {k: r[k] for k in ("beginning_balance", "funds_received", "cash_returned", "total_expense",
+                                      "ending_balance")}
+    if r["status"] == "REPLENISHED":
+        # A rejected expense goes back on the employee's balance (they still
+        # hold that cash); the replenishment released tops the fund up.
+        r["after_review"] = {
+            "rejected_back": r["rejected_total"] or 0, "replenished": r["replenished_amount"] or 0,
+            "new_balance": round(r["ending_balance"] + (r["rejected_total"] or 0) + (r["replenished_amount"] or 0), 2)}
+    r["funds"] = [dict(x) for x in conn.execute(
+        EF_TXN_SELECT + """ WHERE t.user_id=? AND t.status='POSTED' AND t.txn_date BETWEEN ? AND ?
+                            AND COALESCE(t.replenishment_id,0)<>? ORDER BY t.txn_date, t.id""",
+        (r["user_id"], r["period_from"], r["period_to"], rid))]
+    by_cat = {}
+    for e in r["expenses"]:
+        if e["status"] in EXPENSE_LIVE_STATUSES:
+            by_cat[e["category"]] = round(by_cat.get(e["category"], 0) + e["amount"], 2)
+    r["by_category"] = [{"category": k, "amount": v} for k, v in sorted(by_cat.items(), key=lambda kv: -kv[1])]
+    r["current_balance"] = _ef_statement(conn, r["user_id"], None, None)["ending_balance"]
+    return r
+
+
+@app.post("/api/expense-replenishments")
+@login_required
+def create_expense_replenishment():
+    """Bundle every unsubmitted expense of the employee into one request and
+    generate the Replenishment Summary."""
+    u = session["user"]
+    d = request.get_json(silent=True) or {}
+    conn = get_db()
+    target, err = _ef_target_user(conn, u, d.get("user_id"))
+    if err:
+        conn.close()
+        return err
+    uid = target["id"]
+    pend = conn.execute("SELECT * FROM expenses WHERE user_id=? AND status='PENDING' ORDER BY expense_date",
+                        (uid,)).fetchall()
+    if d.get("expense_ids"):
+        wanted = {int(x) for x in d["expense_ids"]}
+        pend = [e for e in pend if e["id"] in wanted]
+    if not pend:
+        conn.close()
+        return jsonify(error="No expenses waiting to be submitted"), 400
+    no_receipt = [e["expense_no"] for e in pend if not conn.execute(
+        "SELECT 1 FROM expense_attachments WHERE expense_id=?", (e["id"],)).fetchone()]
+    if no_receipt:
+        conn.close()
+        return jsonify(error="Attach the receipt first: " + ", ".join(no_receipt)), 400
+    last = conn.execute(
+        "SELECT MAX(period_to) FROM expense_replenishments WHERE user_id=? AND status<>'CANCELLED'", (uid,)).fetchone()[0]
+    first_fund = conn.execute(
+        "SELECT MIN(txn_date) FROM expense_fund_txns WHERE user_id=? AND status='POSTED'", (uid,)).fetchone()[0]
+    earliest_exp = min(e["expense_date"] for e in pend)
+    start = str(_parse_date(last, "d") + timedelta(days=1)) if last else (first_fund or earliest_exp)
+    period_from = min(start, earliest_exp)
+    period_to = datetime.now().strftime("%Y-%m-%d")
+    total = round(sum(e["amount"] for e in pend), 2)
+    # Summary: Beginning + Funds received - Returned - Expenses = Balance.
+    # Balance is what the employee really holds now; Beginning is worked
+    # back from it so the summary always adds up.
+    ending = _ef_statement(conn, uid, None, None)["ending_balance"]
+    inper = _ef_totals(conn, [uid], period_from, period_to).get(uid, {"received": 0.0, "returned": 0.0})
+    beginning = round(ending + total - inper["received"] + inper["returned"], 2)
+    rep_no = next_number(conn, "RPL", "expense_replenishments", "rep_no")
+    cur = conn.execute(
+        """INSERT INTO expense_replenishments (rep_no, user_id, location_id, submitted_by, period_from, period_to,
+               total_expense, expense_count, beginning_balance, funds_received, cash_returned, ending_balance, notes)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (rep_no, uid, target["location_id"], u["id"], period_from, period_to, total, len(pend),
+         beginning, inper["received"], inper["returned"], ending, (d.get("notes") or "").strip() or None))
+    rid = cur.lastrowid
+    conn.executemany("UPDATE expenses SET status='SUBMITTED', replenishment_id=? WHERE id=?", [(rid, e["id"]) for e in pend])
+    audit(conn, "SUBMIT", "EXPENSE_REPLENISHMENT", rid, f"{rep_no} {target['name']} {len(pend)} expense(s) ₱{total:,.2f}")
+    conn.commit()
+    rep = _ef_replenishment(conn, rid)
+    conn.close()
+    return jsonify(rep), 201
+
+
+@app.get("/api/expense-replenishments")
+@login_required
+def list_expense_replenishments():
+    u = session["user"]
+    conn = get_db()
+    finance = _is_expense_finance(conn, u)
+    sql = """SELECT r.*, u.name employee_name, l.name location_name, rv.name reviewed_by_name
+             FROM expense_replenishments r JOIN users u ON u.id=r.user_id
+             LEFT JOIN locations l ON l.id=r.location_id LEFT JOIN users rv ON rv.id=r.reviewed_by WHERE 1=1"""
+    params = []
+    if not finance:
+        sql += " AND r.user_id=?"; params.append(u["id"])
+    elif request.args.get("user_id"):
+        sql += " AND r.user_id=?"; params.append(request.args.get("user_id", type=int))
+    status = request.args.get("status")
+    if status and status != "ALL":
+        sql += " AND r.status=?"; params.append(status)
+    if request.args.get("location_id"):
+        sql += " AND r.location_id=?"; params.append(request.args.get("location_id", type=int))
+    sql += " ORDER BY CASE r.status WHEN 'SUBMITTED' THEN 0 ELSE 1 END, r.id DESC LIMIT 300"
+    rows = [dict(r) for r in conn.execute(sql, params)]
+    conn.close()
+    return jsonify(rows)
+
+
+@app.get("/api/expense-replenishments/<int:rid>")
+@login_required
+def get_expense_replenishment(rid):
+    u = session["user"]
+    conn = get_db()
+    r = _ef_replenishment(conn, rid)
+    if not r or (r["user_id"] != u["id"] and r["submitted_by"] != u["id"] and not _is_expense_finance(conn, u)):
+        conn.close()
+        return jsonify(error="Not found"), 404
+    conn.close()
+    return jsonify(r)
+
+
+@app.post("/api/expense-replenishments/<int:rid>/review")
+@_expense_finance_required
+def review_expense_replenishment(rid):
+    """Approve / reject each expense, then release the replenishment (by
+    default the approved total, so the fund is back to its full amount)."""
+    u = session["user"]
+    d = request.get_json(force=True)
+    conn = get_db()
+    r = conn.execute("SELECT * FROM expense_replenishments WHERE id=?", (rid,)).fetchone()
+    if not r:
+        conn.close()
+        return jsonify(error="Not found"), 404
+    if r["status"] != "SUBMITTED":
+        conn.close()
+        return jsonify(error="This request has already been reviewed or cancelled"), 400
+    if r["user_id"] == u["id"] and u["role"] != "ADMIN":
+        conn.close()
+        return jsonify(error="You can't review your own replenishment — another Accounting / Manager must do it"), 403
+    exps = {e["id"]: e for e in conn.execute("SELECT * FROM expenses WHERE replenishment_id=?", (rid,))}
+    decisions = {int(x["expense_id"]): x for x in (d.get("lines") or []) if x.get("expense_id")}
+    approved = rejected = 0.0
+    updates = []
+    for eid, e in exps.items():
+        if e["status"] != "SUBMITTED":
+            continue
+        dec = decisions.get(eid, {})
+        decision = (dec.get("decision") or "APPROVED").upper()
+        if decision not in ("APPROVED", "REJECTED"):
+            conn.close()
+            return jsonify(error="decision must be APPROVED or REJECTED"), 400
+        notes = (dec.get("notes") or "").strip()
+        if decision == "REJECTED" and not notes:
+            conn.close()
+            return jsonify(error=f"Give the reason for rejecting {e['expense_no']}"), 400
+        updates.append((decision, u["id"], notes or None, eid))
+        if decision == "APPROVED":
+            approved += e["amount"]
+        else:
+            rejected += e["amount"]
+    approved, rejected = round(approved, 2), round(rejected, 2)
+    release = d.get("release_amount")
+    try:
+        release = approved if release in (None, "") else round(float(release), 2)
+    except (TypeError, ValueError):
+        conn.close()
+        return jsonify(error="Replenishment amount must be a number"), 400
+    if release < 0:
+        conn.close()
+        return jsonify(error="Replenishment amount can't be negative"), 400
+    conn.executemany("UPDATE expenses SET status=?, reviewed_by=?, reviewed_at=datetime('now'), review_notes=? WHERE id=?",
+                     updates)
+    txn_no = None
+    if release > 0:
+        txn_no = next_number(conn, "EFR", "expense_fund_txns", "txn_no")
+        conn.execute(
+            """INSERT INTO expense_fund_txns (txn_no, txn_date, user_id, location_id, txn_type, amount, method,
+                   reference, purpose, replenishment_id, recorded_by) VALUES (?,?,?,?,'RELEASE',?,?,?,?,?,?)""",
+            (txn_no, datetime.now().strftime("%Y-%m-%d"), r["user_id"], r["location_id"], release,
+             d.get("method") or "Cash", (d.get("reference") or "").strip() or None,
+             f"Replenishment {r['rep_no']}", rid, u["id"]))
+    conn.execute(
+        """UPDATE expense_replenishments SET status='REPLENISHED', approved_total=?, rejected_total=?,
+               replenished_amount=?, reviewed_by=?, reviewed_at=datetime('now'), review_notes=? WHERE id=?""",
+        (approved, rejected, release, u["id"], (d.get("notes") or "").strip() or None, rid))
+    audit(conn, "REPLENISH", "EXPENSE_REPLENISHMENT", rid,
+          f"{r['rep_no']} approved ₱{approved:,.2f}, rejected ₱{rejected:,.2f}, released ₱{release:,.2f}"
+          + (f" ({txn_no})" if txn_no else ""))
+    conn.commit()
+    rep = _ef_replenishment(conn, rid)
+    conn.close()
+    return jsonify(rep)
+
+
+@app.post("/api/expense-replenishments/<int:rid>/cancel")
+@login_required
+def cancel_expense_replenishment(rid):
+    """Withdraw a request not yet reviewed; its expenses go back to pending."""
+    u = session["user"]
+    reason = ((request.get_json(silent=True) or {}).get("reason") or "").strip()
+    if not reason:
+        return jsonify(error="A reason is required"), 400
+    conn = get_db()
+    r = conn.execute("SELECT * FROM expense_replenishments WHERE id=?", (rid,)).fetchone()
+    if not r or (r["user_id"] != u["id"] and r["submitted_by"] != u["id"] and not _is_expense_finance(conn, u)):
+        conn.close()
+        return jsonify(error="Not found"), 404
+    if r["status"] != "SUBMITTED":
+        conn.close()
+        return jsonify(error="Only a request not yet reviewed can be cancelled"), 400
+    conn.execute("UPDATE expenses SET status='PENDING', replenishment_id=NULL WHERE replenishment_id=? AND status='SUBMITTED'",
+                 (rid,))
+    conn.execute("""UPDATE expense_replenishments SET status='CANCELLED', cancelled_at=datetime('now'), cancelled_by=?,
+                    cancel_reason=? WHERE id=?""", (u["id"], reason, rid))
+    audit(conn, "CANCEL", "EXPENSE_REPLENISHMENT", rid, f"{r['rep_no']}: {reason}")
+    conn.commit()
+    conn.close()
+    return jsonify(ok=True)
 
 
 # ---------------------------------------------------------------- static frontend
