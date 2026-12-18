@@ -643,6 +643,31 @@ network — use your machine's LAN IP instead of localhost).
 **Change these before any real use** — create new users from the Admin → Users
 screen and disable the seeded ones.
 
+## Demo / practice system (separate link for training)
+
+A second copy of the app, with its **own database**, for staff to practise on. Nothing done there touches the
+real system. Turn it on with the environment variable `DEMO_MODE=1`:
+
+- A yellow **DEMO / PRACTICE SYSTEM** banner on every page (also the order form and customer portal), and
+  `[DEMO]` in the browser tab.
+- The login page lists the **practice accounts** (one per role, including a Delivery Driver); tap one to log in.
+- **↺ Reset demo data** (in the banner, Admin account only) erases everything done in the demo and loads the
+  sample data again. The reset only works on a database that was *created* in demo mode, so if `DEMO_MODE` is
+  ever switched on by mistake on the real system, the banner turns red and the reset is refused.
+
+**Setting up the demo link on Railway** (in the same project as the real system):
+
+1. **+ New → GitHub Repo →** this repository (same repo and branch as the real system), so the demo always has
+   the same features.
+2. In the new service's **Variables**: `DEMO_MODE=1` and a different `SESSION_SECRET`. Do **not** set `DB_PATH`
+   to the real system's volume and do **not** attach the real system's volume. With no volume, the demo starts
+   fresh with sample data on every deploy. That is fine for practice. To keep practice data between
+   deploys, give it its **own** new volume and `DB_PATH=/data/demo.db`.
+3. **Settings → Networking → Generate Domain**: that address is the demo link to share with staff.
+
+The app now sets up a brand-new database with one worker at a time (file lock next to the database). Before,
+two gunicorn workers starting on an empty database could both try to seed it and fail to boot.
+
 ## Deploying to Railway
 
 1. Push this folder to a GitHub repo, create a new Railway project from it.

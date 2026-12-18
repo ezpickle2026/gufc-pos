@@ -65,16 +65,49 @@ def _api_error(e):
         msg = f"Server error: {type(e).__name__}: {e}"
     return jsonify(error=msg), 500
 
+# Gunicorn starts several workers at once, each importing this file. On a
+# brand-new database they would all create the tables and seed at the same
+# time (UNIQUE constraint errors, worker fails to boot), so only one at a
+# time does the setup below; the others then find it done.
+import fcntl
+from db import DB_PATH as _DB_PATH
+_boot_lock = open(_DB_PATH + ".boot.lock", "w")
+fcntl.flock(_boot_lock, fcntl.LOCK_EX)
+
 init_db()
 
 # Auto-seed demo data on first boot. This means you do NOT need Railway's
 # Shell/terminal to run seed.py manually — the app seeds itself the first
 # time it starts against an empty database, then never touches it again.
+# Demo / practice system: set DEMO_MODE=1 on a SEPARATE deployment with its
+# own database. Its pages show a DEMO banner, the login page lists practice
+# accounts, and Admin can reset it back to the sample data. The reset only
+# ever runs on a database that was created in demo mode (marked below), so
+# turning DEMO_MODE on by mistake on the real system can't wipe it.
+DEMO_MODE = os.environ.get("DEMO_MODE", "").strip().lower() in ("1", "true", "yes", "on")
+DEMO_DB_MARKER = "demo_database"
+
+
+def _is_demo_database(conn):
+    return conn.execute("SELECT 1 FROM schema_migrations WHERE migration_key=?", (DEMO_DB_MARKER,)).fetchone() is not None
+
+
+def _seed_fresh_database():
+    import seed
+    seed.run(demo=DEMO_MODE)
+    if DEMO_MODE:
+        conn = get_db()
+        conn.execute("INSERT OR IGNORE INTO schema_migrations (migration_key) VALUES (?)", (DEMO_DB_MARKER,))
+        conn.commit()
+        conn.close()
+
+
 _boot_conn = get_db()
 if _boot_conn.execute("SELECT COUNT(*) c FROM locations").fetchone()["c"] == 0:
-    import seed
-    seed.run()
+    _seed_fresh_database()
 _boot_conn.close()
+fcntl.flock(_boot_lock, fcntl.LOCK_UN)
+_boot_lock.close()
 
 # ---------------------------------------------------------------- helpers
 
@@ -392,6 +425,55 @@ def login():
     conn.commit()
     conn.close()
     return jsonify(user=user, permitted_modules=modules)
+
+
+@app.get("/api/demo-info")
+def demo_info():
+    """Public: whether this is the practice system, and its practice logins."""
+    if not DEMO_MODE:
+        return jsonify(demo=False)
+    import seed
+    conn = get_db()
+    is_demo_db = _is_demo_database(conn)
+    conn.close()
+    role_help = {
+        "ADMIN": "everything", "OPERATION_HEAD": "everything except System Reset", "MANAGER": "manager",
+        "ACCOUNTING": "accounting, remittance, expense funds", "ATTENDANT": "POS / cashier",
+        "ORDER_TAKER": "booked orders", "DISPATCHER": "dispatch / deliveries",
+        "SUPERVISOR": "supervisor", "DELIVERY_DRIVER": "driver (phone)",
+    }
+    accounts = [{"username": u, "password": p, "name": n, "role": r, "location": l, "what": role_help.get(r, "")}
+                for u, p, n, r, l in seed.SEED_USERS + seed.DEMO_EXTRA_USERS]
+    return jsonify(demo=True, can_reset=is_demo_db, accounts=accounts if is_demo_db else [])
+
+
+@app.post("/api/demo/reset")
+@roles_required("ADMIN")
+def demo_reset():
+    """Practice system only: erase everything and load the sample data again."""
+    if not DEMO_MODE:
+        return jsonify(error="Not a demo system"), 403
+    conn = get_db()
+    if not _is_demo_database(conn):
+        conn.close()
+        return jsonify(error="This database was not created as a demo — reset refused"), 403
+    conn.close()
+    from db import DB_PATH
+    raw = sqlite3.connect(DB_PATH, timeout=30)
+    try:
+        raw.execute("PRAGMA foreign_keys = OFF")
+        raw.execute("BEGIN IMMEDIATE")
+        tables = [r[0] for r in raw.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")]
+        for t in tables:
+            raw.execute(f'DROP TABLE IF EXISTS "{t}"')
+        raw.commit()
+    finally:
+        raw.close()
+    init_db()
+    _seed_fresh_database()
+    session.clear()
+    return jsonify(ok=True)
 
 
 @app.post("/api/logout")

@@ -168,11 +168,56 @@ async function boot() {
     ? "All Locations" : (myLoc ? myLoc.name : "");
   state.products = await api("/products");
   buildNav();
+  showDemoAdminTools();
   const firstVisible = NAV.find(n => !n.section && navVisible(n));
   switchView(firstVisible ? firstVisible.id : "dashboard");
 }
 
+// ---------------------------------------------------------------- demo / practice system
+// On a deployment started with DEMO_MODE=1: a banner on every page, the
+// practice logins on the login screen, and (Admin) Reset demo data.
+async function setupDemo() {
+  let info = {};
+  try { info = await (await fetch("/api/demo-info", { credentials: "include" })).json(); } catch (e) { return; }
+  if (!info.demo) return;
+  state.demo = info;
+  document.title = "[DEMO] " + document.title;
+  const bar = document.createElement("div");
+  bar.id = "demoBar";
+  bar.className = info.can_reset ? "demo-bar" : "demo-bar danger";
+  bar.innerHTML = info.can_reset
+    ? `<span>\u{1F9EA} <b>DEMO / PRACTICE SYSTEM</b> — pang-practice lang ito. Hindi ito ang totoong system at walang epekto sa totoong data.</span>
+       <button id="demoResetBtn" class="hidden">\u21BA Reset demo data</button>`
+    : `<span>\u26A0 DEMO_MODE is on, but this database was not created as a demo. Turn DEMO_MODE off here and use a separate deployment for practice.</span>`;
+  document.body.prepend(bar);
+  document.body.classList.add("has-demo-bar");
+  const rb = document.getElementById("demoResetBtn");
+  if (rb) rb.addEventListener("click", async () => {
+    if (!confirm("Burahin lahat ng ginawa sa demo at ibalik sa sample data? (Practice system lang ang maaapektuhan.)")) return;
+    try { await api("/demo/reset", { method: "POST" }); toast("Demo data reset", "success"); setTimeout(() => location.reload(), 600); } catch (e) {}
+  });
+  if (info.accounts && info.accounts.length) {
+    const box = document.createElement("div");
+    box.className = "demo-accounts";
+    box.innerHTML = `<div class="demo-accounts-title">Practice accounts — i-tap para mag-login</div>
+      ${info.accounts.map(a => `<button type="button" class="demo-acct" data-u="${esc(a.username)}" data-p="${esc(a.password)}">
+        <b>${esc(a.role.replace(/_/g, " "))}</b><span>${esc(a.name)}${a.location ? " · " + esc(a.location) : ""}</span>
+        <code>${esc(a.username)} / ${esc(a.password)}</code></button>`).join("")}`;
+    document.querySelector(".login-form").after(box);
+    box.querySelectorAll(".demo-acct").forEach(b => b.addEventListener("click", () => {
+      document.getElementById("loginUsername").value = b.dataset.u;
+      document.getElementById("loginPassword").value = b.dataset.p;
+      document.getElementById("loginForm").requestSubmit();
+    }));
+  }
+}
+function showDemoAdminTools() {
+  const rb = document.getElementById("demoResetBtn");
+  if (rb) rb.classList.toggle("hidden", state.user.role !== "ADMIN");
+}
+
 (async function initSession() {
+  await setupDemo();
   const data = await api("/me");
   if (data.user) { state.user = data.user; state.permittedModules = data.permitted_modules || []; boot(); }
 })();
