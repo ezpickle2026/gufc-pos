@@ -744,6 +744,28 @@ CREATE TABLE IF NOT EXISTS expense_replenishments (
     cancelled_by INTEGER REFERENCES users(id),
     cancel_reason TEXT
 );
+
+-- Memorandums (Accounting / Manager / Admin). Control number
+-- GUFC-YYYY-MM-NNN, the sequence restarting every month (by memo date).
+-- Never deleted: cancelled with a reason.
+CREATE TABLE IF NOT EXISTS memorandums (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    memo_no TEXT UNIQUE NOT NULL,
+    memo_date TEXT NOT NULL,
+    to_text TEXT NOT NULL,
+    from_text TEXT NOT NULL,
+    cc_text TEXT,
+    subject TEXT NOT NULL,
+    body TEXT NOT NULL,
+    created_by INTEGER REFERENCES users(id),
+    created_at TEXT DEFAULT (datetime('now')),
+    updated_by INTEGER REFERENCES users(id),
+    updated_at TEXT,
+    status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK(status IN ('ACTIVE','CANCELLED')),
+    cancelled_at TEXT,
+    cancelled_by INTEGER REFERENCES users(id),
+    cancel_reason TEXT
+);
 """
 
 
