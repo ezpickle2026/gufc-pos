@@ -72,6 +72,8 @@ const NAV = [
   { id: "customers", label: "Customers", icon: "\u{1F465}", module: "customers" },
   { id: "receivables", label: "Receivables", icon: "\u{1F4B0}", module: "receivables" },
   { id: "remittances", label: "Remittance & Deposits", icon: "\u{1F3E6}", module: "remittances" },
+  { id: "expense_funds", label: "Expense Funds", icon: "\u{1F4B8}", module: "expense_funds" },
+  { id: "my_expense_fund", label: "My Expense Fund", icon: "\u{1F45B}", any: true },
   { id: "cylinder_deposits", label: "Cylinder Deposits", icon: "\u{1F6E2}\uFE0F", module: "cylinder_deposits" },
   { id: "client_map", label: "Client Map", icon: "\u{1F5FA}\uFE0F", module: "client_map" },
 
@@ -122,6 +124,7 @@ function navVisible(n) {
     return n.roles.includes(state.user.role) || (n.roles.includes("ADMIN") && isAdminLike());
   }
   if (n.module) return hasModule(n.module);
+  if (n.any) return true;  // every logged-in user (e.g. their own expense fund)
   return false;
 }
 
@@ -192,6 +195,7 @@ function render() {
     driver_deliveries: renderDriverDeliveries, delivery_assign: renderDeliveryAssign,
     client_pin: renderClientPin, client_map: renderClientMap, remittances: renderRemittances,
     delivery_schedule: renderDeliverySchedule,
+    expense_funds: renderExpenseFunds, my_expense_fund: renderMyExpenseFund,
   };
   (views[state.view] || renderDashboard)(c);
 }
@@ -5177,6 +5181,7 @@ async function renderRoles(c) {
       client_map: "Client Map (all pinned clients on a map, colour per category)",
       remittances: "Remittance & Deposits (remittances, cheques, bank deposits, other cash, reconciliation)",
       delivery_schedule: "Delivery Schedule (calendar of booked-order deliveries and truck loads)",
+      expense_funds: "Expense Funds (release funds to employees, review expenses & replenishments)",
     };
     openModal(`${locked ? "View" : "Edit"} Modules — ${name}`, `
       ${locked ? `<p style="color:var(--muted);font-size:13px">${name === "OPERATION_HEAD" ? "Operation Head always has full access to every module (everything except the System Reset)" : "Admin always has full access to every module"} — this can't be changed.</p>` : ""}

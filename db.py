@@ -655,6 +655,94 @@ CREATE TABLE IF NOT EXISTS cash_transactions (
     cancelled_by INTEGER REFERENCES users(id),
     cancel_reason TEXT
 );
+
+-- Expense Fund: Accounting releases a fund (cash advance / revolving fund)
+-- to any employee (user). The employee records each expense with the
+-- receipt / photo attached, then submits them for replenishment. Balance =
+-- funds released - cash returned - expenses (not rejected / cancelled).
+CREATE TABLE IF NOT EXISTS expense_fund_txns (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    txn_no TEXT UNIQUE NOT NULL,
+    ts TEXT DEFAULT (datetime('now')),
+    txn_date TEXT NOT NULL,
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    location_id INTEGER REFERENCES locations(id),
+    txn_type TEXT NOT NULL CHECK(txn_type IN ('RELEASE','RETURN')),
+    amount REAL NOT NULL,
+    method TEXT,
+    reference TEXT,
+    purpose TEXT,
+    replenishment_id INTEGER,
+    recorded_by INTEGER REFERENCES users(id),
+    acknowledged_at TEXT,
+    status TEXT NOT NULL DEFAULT 'POSTED' CHECK(status IN ('POSTED','CANCELLED')),
+    cancelled_at TEXT,
+    cancelled_by INTEGER REFERENCES users(id),
+    cancel_reason TEXT
+);
+
+CREATE TABLE IF NOT EXISTS expenses (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    expense_no TEXT UNIQUE NOT NULL,
+    ts TEXT DEFAULT (datetime('now')),
+    expense_date TEXT NOT NULL,
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    location_id INTEGER REFERENCES locations(id),
+    category TEXT NOT NULL,
+    payee TEXT,
+    description TEXT NOT NULL,
+    receipt_no TEXT,
+    amount REAL NOT NULL,
+    recorded_by INTEGER REFERENCES users(id),
+    replenishment_id INTEGER,
+    status TEXT NOT NULL DEFAULT 'PENDING'
+        CHECK(status IN ('PENDING','SUBMITTED','APPROVED','REJECTED','CANCELLED')),
+    reviewed_by INTEGER REFERENCES users(id),
+    reviewed_at TEXT,
+    review_notes TEXT,
+    cancelled_at TEXT,
+    cancelled_by INTEGER REFERENCES users(id),
+    cancel_reason TEXT
+);
+
+CREATE TABLE IF NOT EXISTS expense_attachments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    expense_id INTEGER NOT NULL REFERENCES expenses(id),
+    filename TEXT NOT NULL,
+    mimetype TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    file_data BLOB NOT NULL,
+    uploaded_by INTEGER REFERENCES users(id),
+    uploaded_at TEXT DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS expense_replenishments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    rep_no TEXT UNIQUE NOT NULL,
+    ts TEXT DEFAULT (datetime('now')),
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    location_id INTEGER REFERENCES locations(id),
+    submitted_by INTEGER REFERENCES users(id),
+    period_from TEXT NOT NULL,
+    period_to TEXT NOT NULL,
+    total_expense REAL NOT NULL DEFAULT 0,
+    expense_count INTEGER NOT NULL DEFAULT 0,
+    beginning_balance REAL NOT NULL DEFAULT 0,
+    funds_received REAL NOT NULL DEFAULT 0,
+    cash_returned REAL NOT NULL DEFAULT 0,
+    ending_balance REAL NOT NULL DEFAULT 0,
+    notes TEXT,
+    status TEXT NOT NULL DEFAULT 'SUBMITTED' CHECK(status IN ('SUBMITTED','REPLENISHED','CANCELLED')),
+    approved_total REAL,
+    rejected_total REAL,
+    replenished_amount REAL,
+    reviewed_by INTEGER REFERENCES users(id),
+    reviewed_at TEXT,
+    review_notes TEXT,
+    cancelled_at TEXT,
+    cancelled_by INTEGER REFERENCES users(id),
+    cancel_reason TEXT
+);
 """
 
 
@@ -685,6 +773,7 @@ MODULE_KEYS = [
     "eod_report", "receivables_summary", "customer_growth",
     "stock_import", "sales_targets", "driver_deliveries", "delivery_assign",
     "client_pin", "client_map", "remittances", "delivery_schedule",
+    "expense_funds",
 ]
 
 # Roles with Admin-level access. OPERATION_HEAD can do everything Admin can
@@ -700,10 +789,12 @@ DEFAULT_ROLE_PERMISSIONS = {
         "employees", "staff_schedule", "kpi", "reports", "audit",
         "booked_orders", "incident_reports", "commercial_deliveries", "eod_report",
         "customer_growth", "sales_targets", "remittances", "delivery_schedule",
+        "expense_funds",
     ],
     "ACCOUNTING": [
         "dashboard", "sales", "customers", "receivables", "reports", "eod_report",
         "receivables_summary", "customer_growth", "commercial_deliveries", "remittances",
+        "expense_funds",
     ],
     "ATTENDANT": [
         "dashboard", "pos", "sales", "customers", "receivables", "inventory",
@@ -1332,6 +1423,23 @@ def migrate_schema():
                              (role_name,))
         conn.execute("INSERT INTO schema_migrations (migration_key) VALUES (?)", (MIGRATION_KEY,))
         conn.commit()
+
+    # 43. Expense Fund (funds released by Accounting to employees, expenses
+    #     with receipts, replenishment requests). The management page is
+    #     given by default to Accounting and Manager; every user sees their
+    #     own fund under "My Expense Fund". Runs once.
+    MIGRATION_KEY = "expense_funds_module"
+    if not conn.execute("SELECT 1 FROM schema_migrations WHERE migration_key=?", (MIGRATION_KEY,)).fetchone():
+        for role_name in ("ACCOUNTING", "MANAGER"):
+            if conn.execute("SELECT 1 FROM roles WHERE name=?", (role_name,)).fetchone():
+                conn.execute("INSERT OR IGNORE INTO role_permissions (role_name, module_key) VALUES (?, 'expense_funds')",
+                             (role_name,))
+        conn.execute("INSERT INTO schema_migrations (migration_key) VALUES (?)", (MIGRATION_KEY,))
+        conn.commit()
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_ef_txn_user ON expense_fund_txns(user_id, txn_date)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_expenses_user ON expenses(user_id, expense_date)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_expense_att ON expense_attachments(expense_id)")
+    conn.commit()
 
     conn.close()
 

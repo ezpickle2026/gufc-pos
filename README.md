@@ -32,6 +32,30 @@ model maps cleanly onto Postgres+Prisma if/when you want to migrate.
 
 ## What's new in this update
 
+- **Expense Fund: funds from Accounting, expenses with receipts, and an automatic Replenishment Summary.**
+  - **Expense Funds** (new page under *Customers & Money*; Accounting, Manager, Admin / Operation Head, or any role
+    given *Expense Funds* in Manage Roles): **💸 Release Fund** credits a fund (cash advance / revolving fund) to any
+    employee with a login — amount, purpose, how it was given (Cash, GCash, Bank Transfer, Cheque) and the voucher /
+    reference. **↩ Record Cash Returned** when the employee gives back unused money (never more than they hold).
+    *Employees & Balances* shows, for a period and location, each employee's **Beginning balance, Funds received,
+    Returned, Expenses and Balance**, plus what is not yet submitted / waiting for review and funds not yet
+    confirmed; **🖨 Print Summary** prints it with signature lines. **Open** shows one employee's full fund.
+  - **My Expense Fund** (every user): the balance on hand, **✔ Received** to confirm each fund given to them,
+    **+ Add Expense** (date, amount, category, paid to, description, OR #) — **a receipt or a photo of it is
+    required** (phone camera or gallery, JPG/PNG/PDF; big photos are shrunk before upload), **+ Receipt** to add
+    more, and a printable **Statement** (running balance).
+  - **📤 Submit for Replenishment** bundles every unsubmitted expense into one request (**RPL-…**) and generates the
+    **Expense Replenishment Summary** automatically: Beginning balance + Total budget / funds received − Cash
+    returned − Total expenses = **Balance on hand**, the expenses with their receipts, totals by category, and
+    signature lines (Prepared / Liquidated by, Reviewed & Approved by, Replenishment received by).
+  - **For Review** (Accounting): open a request, check each receipt, **Approve** or **Reject** (reason required —
+    a rejected expense goes back on the employee's balance), then **Approve & Replenish**: releases the approved
+    total by default (editable; 0 = don't release now), so the fund is back to its full amount. The summary then
+    shows the rejected amount, the replenishment and the **new balance**. Nobody can review their own request
+    (except the Admin account).
+  - Accountability: every release, confirmation, expense, attachment, submission, review and cancel is in the
+    Audit Log; nothing is deleted (cancel with a reason). An expense can only be cancelled before it is submitted;
+    a request can be withdrawn before it is reviewed (its expenses go back to *not yet submitted*).
 - **Delivery Schedule (calendar) and Truck Loading.**
   - **Booked Orders** now have a **Delivery Date** (and optional time), required when booking. Orders from the
     online form / portal show **No date** until someone presses **📅 Set Date**; **📅 Move Date** changes it (the old
