@@ -11037,7 +11037,7 @@ CASHBACK_DEFAULTS = {
     "tiers": [{"min": 51, "max": 150, "rate": 20.0},
               {"min": 151, "max": 250, "rate": 40.0},
               {"min": 251, "max": None, "rate": 60.0}],
-    "product_ids": [],      # tanks that count; empty = every cylinder product
+    "product_ids": [],      # tanks that count; empty = every 11kg product (A/S and POL)
     "start_month": None,    # first month that earns (YYYY-MM); set on first use
 }
 CASHBACK_VIEW_ROLES = ("ADMIN", "MANAGER", "ACCOUNTING")
@@ -11114,11 +11114,24 @@ def _cb_next_tier(settings, tanks):
     return None
 
 
-def _cb_product_filter(settings, alias="p"):
+CASHBACK_DEFAULT_KG = 11.0  # only 11kg tanks count unless Settings picks products
+
+
+def _cb_product_ids(settings):
     ids = [int(i) for i in settings.get("product_ids") or []]
     if ids:
-        return f"{alias}.id IN ({','.join(str(i) for i in ids)})", []
-    return f"LOWER(COALESCE({alias}.unit,'')) = 'cylinder'", []
+        return ids
+    conn = get_db()
+    try:
+        return [p["id"] for p in conn.execute("SELECT id, name, sku FROM products").fetchall()
+                if (lambda kg: kg is not None and abs(kg - CASHBACK_DEFAULT_KG) < 0.01)(product_kg_size(p["name"], p["sku"]))]
+    finally:
+        conn.close()
+
+
+def _cb_product_filter(settings, alias="p"):
+    ids = _cb_product_ids(settings) or [0]
+    return f"{alias}.id IN ({','.join(str(int(i)) for i in ids)})", []
 
 
 def _cb_counts_product(conn, settings, product_id):
@@ -11346,7 +11359,7 @@ def save_cashback_settings():
     audit(conn, "UPDATE", "CASHBACK", None,
           f"Cashback settings: {'on' if s['enabled'] else 'off'}; categories {', '.join(s['categories'])}; "
           f"tiers {tier_txt(s['tiers'])}; start {s['start_month']}; "
-          f"products {', '.join(map(str, s['product_ids'])) or 'all cylinders'} "
+          f"products {', '.join(map(str, s['product_ids'])) or 'all 11kg'} "
           f"(was: tiers {tier_txt(old['tiers'])}; categories {', '.join(old['categories'])}; start {old['start_month']})")
     conn.commit()
     conn.close()

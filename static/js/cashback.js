@@ -276,7 +276,7 @@ async function openCashbackSettings(s, done) {
     <div class="field"><label>Tiers (tanks bought in the month → cashback per tank). Leave "to" blank on the last tier for "and above".</label>
       <div id="csTiers">${(s.tiers || []).map(tierRow).join("")}</div>
       <button class="btn small" id="csAddTier" type="button">+ Add tier</button></div>
-    <div class="field"><label>Tanks that count (none ticked = every cylinder product)</label>
+    <div class="field"><label>Tanks that count (none ticked = every 11kg tank only)</label>
       <div style="display:flex;gap:12px;flex-wrap:wrap">${prods.map(p => `<label style="font-weight:400;display:flex;gap:4px;align-items:center">
         <input type="checkbox" class="csProd" value="${p.id}" style="width:auto" ${(s.product_ids || []).includes(p.id) ? "checked" : ""}> ${esc(p.name)}</label>`).join("")}</div></div>
     <div class="field"><label>Start counting from (month)</label><input type="month" id="csStart" value="${esc(s.start_month || "")}" style="max-width:180px">
