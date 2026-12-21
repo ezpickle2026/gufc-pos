@@ -104,7 +104,7 @@ const NAV = [
   { id: "memos", label: "Memorandum", icon: "\u{1F4DD}", roles: ["ADMIN", "MANAGER", "ACCOUNTING"] },
   { id: "users", label: "Users", icon: "\u{1F464}", roles: ["ADMIN", "MANAGER"] },
   { id: "roles", label: "Manage Roles", icon: "\u{1F511}", roles: ["ADMIN", "MANAGER"] },
-  { id: "products", label: "Products", icon: "\u{1F3F7}", roles: ["ADMIN"] },
+  { id: "products", label: "Products", icon: "\u{1F3F7}", roles: ["ADMIN", "ACCOUNTING"] },
   { id: "discounts", label: "Discounts & Promos", icon: "\u{1F3AB}", roles: ["ADMIN", "MANAGER"] },
   { id: "locations", label: "Locations", icon: "\u{1F3E2}", roles: ["ADMIN"] },
   // strict: Admin only — Operation Head has every other Admin screen but not this one.
@@ -3876,11 +3876,14 @@ async function renderUsers(c) {
 
 // ================================================================== ADMIN: PRODUCTS
 async function renderProducts(c) {
-  c.innerHTML = `<div style="margin-bottom:12px;display:flex;gap:8px;flex-wrap:wrap">
+  // Accounting may only change prices; everything else is Admin-only.
+  const full = isAdminLike();
+  c.innerHTML = (full ? `<div style="margin-bottom:12px;display:flex;gap:8px;flex-wrap:wrap">
     <button class="btn green" id="newProdBtn">+ New Product</button>
     <a class="btn" href="/api/products/template">Download CSV Template</a>
     <button class="btn" id="importProdBtn">Import CSV</button>
-  </div><div id="prodTable">Loading...</div>`;
+  </div>` : `<p style="font-size:13px;color:var(--muted);margin:0 0 12px">You can change product prices here. Ask the Admin to add, rename or delete a product.</p>`)
+    + `<div id="prodTable">Loading...</div>`;
   async function load() {
     state.products = await api("/products");
     document.getElementById("prodTable").innerHTML = `<div class="table-wrap"><table><thead><tr>
@@ -3888,20 +3891,21 @@ async function renderProducts(c) {
     </tr></thead><tbody>
       ${state.products.map(p => `<tr><td>${esc(p.sku)}</td><td>${esc(p.name)}</td><td>${esc(p.category)}</td>
         <td>${money(p.price)}</td><td>${money(p.cost)}</td><td>${money(p.deposit_price)}</td><td>${p.min_stock}</td>
-        <td style="display:flex;gap:6px"><button class="btn small" onclick="editProduct(${p.id})">Edit</button>
-          <button class="btn small danger" onclick="deleteProduct(${p.id})">Delete</button></td></tr>`).join("")}
+        <td style="display:flex;gap:6px"><button class="btn small" onclick="editProduct(${p.id})">${full ? "Edit" : "Edit Price"}</button>
+          ${full ? `<button class="btn small danger" onclick="deleteProduct(${p.id})">Delete</button>` : ""}</td></tr>`).join("")}
     </tbody></table></div>`;
   }
   function formFields(p = {}) {
+    const lock = full ? "" : "disabled";
     return `
       <div class="field"><label>SKU</label><input id="pSku" value="${esc(p.sku || "")}" ${p.id ? "disabled" : ""}></div>
-      <div class="field"><label>Name</label><input id="pName" value="${esc(p.name || "")}"></div>
-      <div class="field"><label>Category</label><input id="pCat" value="${esc(p.category || "LPG Cylinder")}"></div>
+      <div class="field"><label>Name</label><input id="pName" value="${esc(p.name || "")}" ${lock}></div>
+      <div class="field"><label>Category</label><input id="pCat" value="${esc(p.category || "LPG Cylinder")}" ${lock}></div>
       <div class="field"><label>Selling Price (Refill)</label><input type="number" id="pPrice" value="${p.price ?? ""}"></div>
       <div class="field"><label>Cost Price</label><input type="number" id="pCost" value="${p.cost ?? 0}"></div>
       <div class="field"><label>Cylinder Deposit Fee (added on top for New/Deposit sales)</label><input type="number" id="pDeposit" value="${p.deposit_price ?? 0}"></div>
       <div class="field"><label>Price per KG (for 50kg commercial weight-billing)</label><input type="number" step="0.01" id="pPricePerKg" value="${p.price_per_kg ?? 0}"></div>
-      <div class="field"><label>Minimum Stock Level</label><input type="number" id="pMin" value="${p.min_stock ?? 10}"></div>
+      <div class="field"><label>Minimum Stock Level</label><input type="number" id="pMin" value="${p.min_stock ?? 10}" ${lock}></div>
     `;
   }
   function readForm() {
@@ -3913,7 +3917,7 @@ async function renderProducts(c) {
       min_stock: document.getElementById("pMin").value,
     };
   }
-  document.getElementById("newProdBtn").addEventListener("click", () => {
+  if (full) document.getElementById("newProdBtn").addEventListener("click", () => {
     openModal("New Product", formFields() + `<div class="modal-actions"><button class="btn" onclick="closeModal()">Cancel</button>
       <button class="btn green" id="pSaveBtn">Save</button></div>`, () => {
       document.getElementById("pSaveBtn").addEventListener("click", async () => {
@@ -3924,7 +3928,7 @@ async function renderProducts(c) {
   });
   window.editProduct = (id) => {
     const p = state.products.find(x => x.id === id);
-    openModal("Edit Product", formFields(p) + `<div class="modal-actions"><button class="btn" onclick="closeModal()">Cancel</button>
+    openModal(full ? "Edit Product" : "Edit Price", formFields(p) + `<div class="modal-actions"><button class="btn" onclick="closeModal()">Cancel</button>
       <button class="btn green" id="pSaveBtn">Save Changes</button></div>`, () => {
       document.getElementById("pSaveBtn").addEventListener("click", async () => {
         try { await api(`/products/${id}`, { method: "PUT", body: readForm() }); closeModal(); toast("Product updated", "success"); load(); }
@@ -3941,7 +3945,7 @@ async function renderProducts(c) {
       load();
     } catch (e) {}
   };
-  document.getElementById("importProdBtn").addEventListener("click", () => {
+  if (full) document.getElementById("importProdBtn").addEventListener("click", () => {
     openModal("Import Products from CSV", `
       <p style="font-size:13px;color:var(--muted)">Download the template above, fill it in, then upload it here.</p>
       <div class="field"><input type="file" id="prodCsvFile" accept=".csv"></div>
