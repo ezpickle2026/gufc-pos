@@ -774,21 +774,52 @@ def products_csv_import():
     return jsonify(created=created, errors=errors)
 
 
+# Accounting may change a product's prices (selling price, cost, deposit fee,
+# price per kg) but nothing else about it — name, SKU, category, min stock,
+# creating, importing and deleting products stay Admin-only.
+PRODUCT_PRICE_ROLES = ("ADMIN", "ACCOUNTING")
+
+
 @app.put("/api/products/<int:pid>")
-@roles_required("ADMIN")
+@roles_required(*PRODUCT_PRICE_ROLES)
 def update_product(pid):
     d = request.get_json(force=True)
     conn = get_db()
-    prev = conn.execute("SELECT price_per_kg FROM products WHERE id=?", (pid,)).fetchone()
-    if prev:
-        record_rate_change(conn, prev["price_per_kg"], d.get("price_per_kg"), product_id=pid)
+    prev = conn.execute("SELECT * FROM products WHERE id=?", (pid,)).fetchone()
+    if not prev:
+        conn.close()
+        return jsonify(error="Product not found"), 404
+    try:
+        price = float(d["price"])
+        cost = float(d.get("cost") or 0)
+        deposit_price = float(d.get("deposit_price") or 0)
+        price_per_kg = float(d.get("price_per_kg") or 0)
+    except (KeyError, TypeError, ValueError):
+        conn.close()
+        return jsonify(error="Enter valid numbers for the prices"), 400
+    if min(price, cost, deposit_price, price_per_kg) < 0:
+        conn.close()
+        return jsonify(error="Prices can't be negative"), 400
+    record_rate_change(conn, prev["price_per_kg"], price_per_kg, product_id=pid)
+    if not is_admin_like(session["user"]["role"]):
+        # Price-only edit (Accounting): keep every other field as it was.
+        conn.execute(
+            "UPDATE products SET price=?, cost=?, deposit_price=?, price_per_kg=? WHERE id=?",
+            (price, cost, deposit_price, price_per_kg, pid),
+        )
+        audit(conn, "UPDATE", "PRODUCTS", pid,
+              f"price change by {session['user']['role']}: price {prev['price']}->{price} cost {prev['cost']}->{cost} "
+              f"deposit_price {prev['deposit_price']}->{deposit_price} price_per_kg {prev['price_per_kg']}->{price_per_kg}")
+        conn.commit()
+        conn.close()
+        return jsonify(ok=True)
     conn.execute(
         "UPDATE products SET name=?, category=?, unit=?, price=?, cost=?, deposit_price=?, price_per_kg=?, min_stock=? WHERE id=?",
-        (d["name"], d.get("category", ""), d.get("unit", "cylinder"), float(d["price"]),
-         float(d.get("cost") or 0), float(d.get("deposit_price") or 0), float(d.get("price_per_kg") or 0),
+        (d["name"], d.get("category", ""), d.get("unit", "cylinder"), price,
+         cost, deposit_price, price_per_kg,
          int(d.get("min_stock") or 0), pid),
     )
-    audit(conn, "UPDATE", "PRODUCTS", pid, f"price={d['price']} cost={d.get('cost',0)} deposit_price={d.get('deposit_price',0)}")
+    audit(conn, "UPDATE", "PRODUCTS", pid, f"price={price} cost={cost} deposit_price={deposit_price}")
     conn.commit()
     conn.close()
     return jsonify(ok=True)
