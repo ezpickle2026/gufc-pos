@@ -1759,6 +1759,7 @@ PORTAL_MAX_FAILED = 5
 PORTAL_LOCK_MINUTES = 15
 PORTAL_MIN_PASSWORD = 8
 PORTAL_MAX_OPEN_ORDERS = 10
+PORTAL_MAX_DELIVERY_DAYS_AHEAD = 60
 
 
 def _portal_audit(conn, action, record_id=None, details=None, username=None):
@@ -1996,7 +1997,7 @@ def portal_orders():
     conn = get_db()
     rows = conn.execute(
         """SELECT bo.id, bo.order_no, bo.order_date, bo.status, bo.showroom_location_id, bo.delivery_address,
-                  bo.notes, bo.source, bo.fulfilled_at, l.name location_name
+                  bo.notes, bo.source, bo.fulfilled_at, bo.delivery_date, bo.delivery_time, l.name location_name
            FROM booked_orders bo LEFT JOIN locations l ON l.id = bo.showroom_location_id
            WHERE bo.customer_id=? ORDER BY bo.order_date DESC, bo.id DESC LIMIT 200""",
         (g.portal["id"],)).fetchall()
@@ -2026,6 +2027,19 @@ def portal_place_order():
         return jsonify(error="Too many line items"), 400
     if not address:
         return jsonify(error="Delivery address is required"), 400
+    # Preferred delivery date: saved as the booked order's delivery date, so it
+    # shows up in Booked Orders / Delivery Schedule (staff can still move it).
+    try:
+        delivery_date = _parse_delivery_date(d.get("delivery_date"))
+    except ValueError as e:
+        return jsonify(error=str(e)), 400
+    if not delivery_date:
+        return jsonify(error="Pick your preferred delivery date"), 400
+    today = (datetime.now(timezone.utc) + timedelta(hours=APP_TZ_OFFSET_HOURS)).date()
+    if delivery_date < today.isoformat():
+        return jsonify(error="Preferred delivery date can't be in the past"), 400
+    if delivery_date > (today + timedelta(days=PORTAL_MAX_DELIVERY_DAYS_AHEAD)).isoformat():
+        return jsonify(error=f"Preferred delivery date must be within {PORTAL_MAX_DELIVERY_DAYS_AHEAD} days"), 400
     conn = get_db()
     open_orders = conn.execute("SELECT COUNT(*) FROM booked_orders WHERE customer_id=? AND status='PENDING'",
                                (g.portal["id"],)).fetchone()[0]
@@ -2049,13 +2063,13 @@ def portal_place_order():
         merged[pid] = merged.get(pid, 0) + qty
     order_no = next_number(conn, "ORD", "booked_orders", "order_no")
     cur = conn.execute(
-        """INSERT INTO booked_orders (order_no, customer_id, customer_phone, delivery_address, source, notes)
-           VALUES (?,?,?,?,?,?)""",
+        """INSERT INTO booked_orders (order_no, customer_id, customer_phone, delivery_address, source, notes, delivery_date)
+           VALUES (?,?,?,?,?,?,?)""",
         (order_no, g.portal["id"], g.portal["phone"] or "", address[:500], "CUSTOMER",
-         ("[Customer Portal] " + (d.get("notes") or "").strip())[:500]))
+         ("[Customer Portal] " + (d.get("notes") or "").strip())[:500], delivery_date))
     for pid, qty in merged.items():
         conn.execute("INSERT INTO booked_order_items (order_id, product_id, qty) VALUES (?,?,?)", (cur.lastrowid, pid, qty))
-    audit_detail = f"{order_no} placed in customer portal"
+    audit_detail = f"{order_no} placed in customer portal, preferred delivery {delivery_date}"
     _portal_audit(conn, "CREATE_ORDER", cur.lastrowid, audit_detail)
     conn.commit()
     conn.close()
