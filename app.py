@@ -20,6 +20,9 @@ from reports import (xlsx_response, pdf_table_response, sections_pdf_response, s
                      eod_xlsx_response, swapped_pdf_response, swapped_xlsx_response,
                      customer_growth_pdf_response, customer_growth_xlsx_response,
                      customer_kg_pdf_response, customer_kg_xlsx_response)
+from analytics import (BUILDERS as ANALYSIS_BUILDERS, Period as AnalysisPeriod, build_all as build_all_analyses,
+                       parse_period as parse_analysis_period)
+from analytics_export import xlsx_analysis_response, pdf_analysis_response, pptx_analysis_response
 
 app = Flask(__name__, static_folder="static", static_url_path="")
 app.secret_key = os.environ.get("SESSION_SECRET", "dev-secret-change-me")
@@ -11779,6 +11782,77 @@ def cashback_post_period(period):
     conn.commit()
     conn.close()
     return jsonify(ok=True, changed=changed)
+
+
+# ---------------------------------------------------------------- analysis
+# Accounts Payment Efficiency, Sales Performance, Product Performance and
+# Expenses, for a period and location; exported to Excel, a PDF report or a
+# PowerPoint deck (one analysis, or all four as the complete report).
+ANALYSIS_ROLES = ("ADMIN", "MANAGER", "ACCOUNTING")
+
+
+def _analysis_period(conn):
+    u = session["user"]
+    start, end = parse_analysis_period(request.args, APP_TZ_OFFSET_HOURS)
+    loc_id = request.args.get("location_id", type=int)
+    # Roles outside finance only see their own location.
+    if u["role"] not in ALL_LOCATION_FINANCE_ROLES:
+        loc_id = u["location_id"]
+    loc_name = None
+    if loc_id:
+        row = conn.execute("SELECT name FROM locations WHERE id=?", (loc_id,)).fetchone()
+        if not row:
+            raise ValueError("Unknown location")
+        loc_name = row["name"]
+    return AnalysisPeriod(start, end, APP_TZ_OFFSET_HOURS, loc_id, loc_name)
+
+
+def _analysis_data(kind):
+    conn = get_db()
+    try:
+        period = _analysis_period(conn)
+        if kind == "all":
+            return build_all_analyses(conn, period)
+        if kind not in ANALYSIS_BUILDERS:
+            raise LookupError(kind)
+        return [ANALYSIS_BUILDERS[kind](conn, period)]
+    finally:
+        conn.close()
+
+
+@app.get("/api/analysis/<kind>")
+@roles_or_module_required(*ANALYSIS_ROLES, module="analytics")
+def analysis_view(kind):
+    try:
+        data = _analysis_data(kind)
+    except ValueError as e:
+        return jsonify(error=str(e)), 400
+    except LookupError:
+        return jsonify(error="Unknown analysis"), 404
+    return jsonify(analyses=data)
+
+
+@app.get("/api/analysis/<kind>/export")
+@roles_or_module_required(*ANALYSIS_ROLES, module="analytics")
+def analysis_export(kind):
+    fmt = request.args.get("format", "xlsx")
+    if fmt not in ("xlsx", "pdf", "pptx"):
+        return jsonify(error="format must be xlsx, pdf or pptx"), 400
+    try:
+        data = _analysis_data(kind)
+    except ValueError as e:
+        return jsonify(error=str(e)), 400
+    except LookupError:
+        return jsonify(error="Unknown analysis"), 404
+    conn = get_db()
+    audit(conn, "EXPORT", "ANALYSIS", kind, f"Analysis exported ({fmt}): {data[0]['subtitle']}")
+    conn.commit()
+    conn.close()
+    if fmt == "pdf":
+        return pdf_analysis_response(data)
+    if fmt == "pptx":
+        return pptx_analysis_response(data)
+    return xlsx_analysis_response(data)
 
 
 # ---------------------------------------------------------------- static frontend

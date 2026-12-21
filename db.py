@@ -833,7 +833,7 @@ MODULE_KEYS = [
     "eod_report", "receivables_summary", "customer_growth",
     "stock_import", "sales_targets", "driver_deliveries", "delivery_assign",
     "client_pin", "client_map", "remittances", "delivery_schedule",
-    "expense_funds", "expense_sub_release", "cashback",
+    "expense_funds", "expense_sub_release", "cashback", "analytics",
 ]
 
 # Roles with Admin-level access. OPERATION_HEAD can do everything Admin can
@@ -849,12 +849,12 @@ DEFAULT_ROLE_PERMISSIONS = {
         "employees", "staff_schedule", "kpi", "reports", "audit",
         "booked_orders", "incident_reports", "commercial_deliveries", "eod_report",
         "customer_growth", "sales_targets", "remittances", "delivery_schedule",
-        "expense_funds", "cashback",
+        "expense_funds", "cashback", "analytics",
     ],
     "ACCOUNTING": [
         "dashboard", "sales", "customers", "receivables", "reports", "eod_report",
         "receivables_summary", "customer_growth", "commercial_deliveries", "remittances",
-        "expense_funds", "cashback",
+        "expense_funds", "cashback", "analytics",
     ],
     "ATTENDANT": [
         "dashboard", "pos", "sales", "customers", "receivables", "inventory",
@@ -1536,6 +1536,19 @@ def migrate_schema():
         for role_name in ("ACCOUNTING", "MANAGER"):
             if conn.execute("SELECT 1 FROM roles WHERE name=?", (role_name,)).fetchone():
                 conn.execute("INSERT OR IGNORE INTO role_permissions (role_name, module_key) VALUES (?, 'cashback')",
+                             (role_name,))
+        conn.execute("INSERT INTO schema_migrations (migration_key) VALUES (?)", (MIGRATION_KEY,))
+    conn.commit()
+
+    # 47. Analysis page (payment efficiency, sales, products, expenses),
+    #     given by default to Accounting and Manager. Runs once.
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_expenses_date ON expenses(expense_date)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_receivables_invoice_date ON receivables(invoice_date)")
+    MIGRATION_KEY = "analytics_module"
+    if not conn.execute("SELECT 1 FROM schema_migrations WHERE migration_key=?", (MIGRATION_KEY,)).fetchone():
+        for role_name in ("ACCOUNTING", "MANAGER"):
+            if conn.execute("SELECT 1 FROM roles WHERE name=?", (role_name,)).fetchone():
+                conn.execute("INSERT OR IGNORE INTO role_permissions (role_name, module_key) VALUES (?, 'analytics')",
                              (role_name,))
         conn.execute("INSERT INTO schema_migrations (migration_key) VALUES (?)", (MIGRATION_KEY,))
     conn.commit()

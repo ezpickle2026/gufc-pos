@@ -99,6 +99,7 @@ const NAV = [
 
   { section: "Reports & Admin" },
   { id: "reports", label: "Reports", icon: "\u{1F4CA}", module: "reports" },
+  { id: "analytics", label: "Analysis", icon: "\u{1F9EE}", module: "analytics" },
   { id: "audit", label: "Audit Log", icon: "\u{1F4DC}", module: "audit" },
   { id: "incident_reports", label: "Incident Reports", icon: "\u{26A0}\uFE0F", module: "incident_reports" },
   { id: "memos", label: "Memorandum", icon: "\u{1F4DD}", roles: ["ADMIN", "MANAGER", "ACCOUNTING"] },
@@ -243,7 +244,7 @@ function render() {
     client_pin: renderClientPin, client_map: renderClientMap, remittances: renderRemittances,
     delivery_schedule: renderDeliverySchedule,
     expense_funds: renderExpenseFunds, my_expense_fund: renderMyExpenseFund,
-    memos: renderMemos, cashback: renderCashback,
+    memos: renderMemos, cashback: renderCashback, analytics: renderAnalytics,
   };
   (views[state.view] || renderDashboard)(c);
 }
@@ -5281,6 +5282,7 @@ async function renderRoles(c) {
       expense_funds: "Expense Funds (release funds to employees, review expenses & replenishments)",
       expense_sub_release: "Expense Fund: release from own fund to other employees (e.g. Supervisor)",
       cashback: "Cashback (MRTO / ERTO / Solus monthly cashback: balances, report, corrections)",
+      analytics: "Analysis (payment efficiency, sales, product, expenses; Excel / PDF / PowerPoint)",
     };
     openModal(`${locked ? "View" : "Edit"} Modules — ${name}`, `
       ${locked ? `<p style="color:var(--muted);font-size:13px">${name === "OPERATION_HEAD" ? "Operation Head always has full access to every module (everything except the System Reset)" : "Admin always has full access to every module"} — this can't be changed.</p>` : ""}
