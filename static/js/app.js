@@ -2648,9 +2648,18 @@ async function renderInventory(c) {
     const rows = await api("/inventory");
     const empties = await api("/inventory/empties");
     const swapped = await api("/inventory/swapped-empties");
+    const incoming = await api("/transfers/incoming").catch(() => []);
     const brandTotals = {};
     swapped.forEach(r => brandTotals[r.brand] = (brandTotals[r.brand] || 0) + r.quantity);
     c.innerHTML = `
+      ${incoming.length ? `<div class="card" style="margin-bottom:14px;border-left:4px solid var(--warn, #e0a800)">
+        <h3 style="margin-top:0">\u{1F69A} Incoming Dispatches — not yet in your inventory</h3>
+        <p style="color:var(--muted);font-size:13px;margin-top:0">These were dispatched to ${isAdmin ? "a location" : "your location"} and are still in transit. Press <b>Receive</b> once the cylinders arrive to add them to the stock below.</p>
+        <div class="table-wrap"><table><thead><tr><th>Dispatch #</th><th>Date</th><th>From</th>${isAdmin ? "<th>To</th>" : ""}<th>Items</th><th></th></tr></thead><tbody>
+          ${incoming.map(t => `<tr><td>${esc(t.transfer_no)}</td><td>${esc(t.ts)}</td><td>${esc(t.from_name)}</td>${isAdmin ? `<td>${esc(t.to_name)}</td>` : ""}
+            <td>${t.items.map(i => `${i.cylinder_state === 'SWAPPED' ? `${esc(i.swap_brand)} empty (${esc(i.product_name)})` : esc(i.product_name)} x${i.qty} <span class="badge ${i.cylinder_state === 'FULL' ? 'green' : i.cylinder_state === 'SWAPPED' ? 'warn' : 'gray'}">${esc(i.cylinder_state || 'FULL')}</span>`).join(", ")}</td>
+            <td><button class="btn small green" data-recv="${t.id}">Receive</button></td></tr>`).join("")}
+        </tbody></table></div></div>` : ""}
       ${isAdmin ? `<div style="margin-bottom:12px;display:flex;gap:8px">
         <button class="btn green" id="adjustStockBtn">+ Adjust Stock</button>
         <a class="btn" href="/api/reports/inventory/export?format=xlsx">Export Excel</a>
@@ -2689,6 +2698,13 @@ async function renderInventory(c) {
           <td><b${e.quantity < 0 ? ' style="color:var(--danger)" title="Negative — a voided swap sale reversed an empty that was already dispatched. Recount and adjust."' : ""}>${e.quantity}</b></td></tr>`).join("")
           : `<tr><td colspan="4" style="color:var(--muted)">No swapped empties on hand.</td></tr>`}
       </tbody></table></div>`;
+    c.querySelectorAll("[data-recv]").forEach(b => b.addEventListener("click", async () => {
+      const t = incoming.find(x => String(x.id) === b.dataset.recv);
+      if (t && !confirm(`Receive ${t.transfer_no} from ${t.from_name}? The cylinders will be added to ${t.to_name}'s inventory.`)) return;
+      b.disabled = true;
+      try { await api(`/transfers/${b.dataset.recv}/receive`, { method: "POST" }); toast("Received — inventory updated", "success"); load(); }
+      catch (e) { b.disabled = false; }
+    }));
     if (isAdmin) {
       document.getElementById("adjustStockBtn").addEventListener("click", openAdjustStockModal);
       document.getElementById("adjustEmptiesBtn").addEventListener("click", openAdjustEmptiesModal);
@@ -2944,7 +2960,7 @@ async function renderStockTransfers(c) {
     </tr></thead><tbody>
       ${rows.map(t => `<tr><td>${t.transfer_no}</td><td>${t.ts}</td><td>${esc(t.from_name)}</td><td>${esc(t.to_name)}</td>
         <td>${t.items.map(i => `${i.cylinder_state === 'SWAPPED' ? `${esc(i.swap_brand)} empty (${esc(i.product_name)})` : esc(i.product_name)} x${i.qty}${i.cylinder_state === 'EMPTY' ? ' <span class="badge gray">EMPTY</span>' : i.cylinder_state === 'SWAPPED' ? ' <span class="badge warn">SWAPPED</span>' : ' <span class="badge green">FULL</span>'}`).join(", ")}</td>
-        <td><span class="badge ${t.status === 'RECEIVED' ? 'green' : t.status === 'CANCELLED' ? 'danger' : 'warn'}">${t.status}</span></td>
+        <td><span class="badge ${t.status === 'RECEIVED' ? 'green' : t.status === 'CANCELLED' ? 'danger' : 'warn'}"${t.status === 'RELEASED' && t.to_location ? ' title="In transit — not yet in the destination inventory until received"' : ""}>${t.status === 'RELEASED' && t.to_location ? 'IN TRANSIT' : t.status}</span></td>
         <td style="white-space:nowrap">${t.status === 'RELEASED' ? `<button class="btn small green" onclick="receiveXfer(${t.id})">Mark Received</button>` : ""}
           ${isAdminLike() && t.status !== 'CANCELLED' ? `<button class="btn small" onclick="editXfer(${t.id})">Edit</button>
             <button class="btn small danger" onclick="cancelXfer(${t.id})">Cancel</button>` : ""}</td>
@@ -3088,7 +3104,10 @@ async function renderStockTransfers(c) {
             to_external: to === "PLANT" ? plant : null,
             items,
           }});
-          closeModal(); toast(ex ? "Dispatch updated" : "Dispatched", "success"); load();
+          closeModal();
+          toast(ex ? "Dispatch updated" : (to === "PLANT" ? "Dispatched"
+            : "Dispatched — stock is in transit. It's added to the destination's inventory once they press Mark Received (on their Inventory page)."), "success");
+          load();
         } catch (e) {}
       });
     });

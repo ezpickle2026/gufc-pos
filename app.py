@@ -5154,13 +5154,60 @@ def cancel_transfer(tid):
     return jsonify(ok=True)
 
 
+TRANSFER_ROLES = ("ADMIN", "DISPATCHER", "SUPERVISOR")
+
+
+def _can_manage_transfers(conn, u):
+    return u["role"] in _with_operation_head(TRANSFER_ROLES) or has_module_access(conn, u["role"], "transfers")
+
+
+@app.get("/api/transfers/incoming")
+@login_required
+def incoming_transfers():
+    """Dispatches on the way to the user's own location (released but not yet
+    received). Shown on the Inventory page so the receiving location — e.g. the
+    Batasan attendant, who has no Dispatch module — can confirm them and get the
+    cylinders into their stock. Admin-like roles see every location's."""
+    u = session["user"]
+    conn = get_db()
+    sql = """SELECT t.*, lf.name from_name, lt.name to_name, us.name dispatched_by_name
+             FROM transfers t
+             JOIN locations lf ON lf.id=t.from_location
+             JOIN locations lt ON lt.id=t.to_location
+             LEFT JOIN users us ON us.id=t.user_id
+             WHERE t.status='RELEASED' AND t.to_location IS NOT NULL"""
+    params = []
+    if not is_admin_like(u["role"]):
+        if not u.get("location_id"):
+            conn.close(); return jsonify([])
+        sql += " AND t.to_location=?"
+        params.append(u["location_id"])
+    rows = conn.execute(sql + " ORDER BY t.ts", params).fetchall()
+    out = []
+    for t in rows:
+        items = conn.execute(
+            "SELECT ti.*, p.name product_name FROM transfer_items ti JOIN products p ON p.id=ti.product_id WHERE transfer_id=?",
+            (t["id"],),
+        ).fetchall()
+        out.append({**dict(t), "items": [dict(i) for i in items]})
+    conn.close()
+    return jsonify(out)
+
+
 @app.post("/api/transfers/<int:tid>/receive")
-@roles_or_module_required("ADMIN", "DISPATCHER", "SUPERVISOR", module="transfers")
+@login_required
 def receive_transfer(tid):
+    """Mark a dispatch received: the cylinders are added to the destination.
+    Anyone who manages dispatches can do it, and so can the staff of the
+    destination location itself (they're the ones who see the cylinders arrive)."""
+    u = session["user"]
     conn = get_db()
     t = conn.execute("SELECT * FROM transfers WHERE id=?", (tid,)).fetchone()
     if not t:
         conn.close(); return jsonify(error="Not found"), 404
+    at_destination = t["to_location"] is not None and t["to_location"] == u.get("location_id")
+    if not at_destination and not _can_manage_transfers(conn, u):
+        conn.close(); return jsonify(error="Forbidden: only the receiving location or Dispatch can receive this"), 403
     if t["status"] != "RELEASED":
         conn.close(); return jsonify(error=f"Transfer already {t['status']}"), 400
     items = [
