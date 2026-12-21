@@ -94,6 +94,7 @@ function orderCard(o) {
     <div class="steps ${o.status_label === "Cancelled" ? "cancel" : ""}">${[1, 2, 3].map(i => `<div class="${i <= step ? "on" : ""}"></div>`).join("")}</div>
     <div class="steplbl"><span>Received</span><span>Confirmed</span><span>${o.status_label === "Cancelled" ? "Cancelled" : "Completed"}</span></div>
     <p class="small" style="margin:8px 0">${esc(o.status_detail)}</p>
+    ${o.delivery_date ? `<div class="small" style="margin-bottom:6px">📅 Delivery date: <b>${esc(day(o.delivery_date))}</b>${o.delivery_time ? ` ${esc(o.delivery_time)}` : ""}</div>` : ""}
     <div class="small">${o.items.map(i => `${esc(i.product_name)} × ${i.qty}`).join("<br>")}</div>
     <div class="small muted" style="margin-top:6px">Est. ${money(o.estimated_total)} at current prices${o.delivery_address ? ` · Deliver to: ${esc(o.delivery_address)}` : ""}</div>
     ${o.can_cancel ? `<div style="margin-top:10px"><button class="btn small danger" data-cancel="${o.id}" data-no="${esc(o.order_no)}">Cancel order</button></div>` : ""}
@@ -154,12 +155,18 @@ async function viewOrder(main) {
     <div id="itemRows"></div>
     <button type="button" class="add-btn" id="addItem">+ Add another product</button>
     <div style="display:flex;justify-content:space-between;margin:14px 0;font-weight:700"><span>Estimated total</span><span id="oTotal">₱0.00</span></div>
+    <div class="field"><label for="oDate">Preferred delivery date</label><input type="date" id="oDate" required></div>
     <div class="field"><label for="oAddr">Delivery address</label><textarea id="oAddr" rows="2">${esc(P.me.address || "")}</textarea></div>
     <div class="field"><label for="oNotes">Notes (preferred time, landmarks, etc.)</label><textarea id="oNotes" rows="2"></textarea></div>
     <button class="btn green block" id="oSubmit">Submit Order</button>
     <p class="muted small" style="margin:10px 0 0">Prices shown are current prices. The final amount is on your receipt / delivery receipt${P.me.is_credit ? " and will be charged to your account per your terms" : ""}.</p>
   </div>`;
   const rows = document.getElementById("itemRows");
+  const dEl = document.getElementById("oDate");
+  const ymd = (dt) => `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
+  const now = new Date();
+  dEl.min = ymd(now);
+  dEl.max = ymd(new Date(now.getFullYear(), now.getMonth(), now.getDate() + 60));
   const opts = P.products.map(p => `<option value="${p.id}" data-price="${p.price}">${esc(p.name)} — ${money(p.price)}</option>`).join("");
   function total() {
     let t = 0;
@@ -186,13 +193,16 @@ async function viewOrder(main) {
     const items = [...rows.querySelectorAll(".item-row")].map(r => ({
       product_id: r.querySelector("select").value, qty: parseInt(r.querySelector("input").value, 10) || 0 }));
     if (items.some(i => i.qty < 1)) { err.textContent = "Quantity must be at least 1."; err.classList.remove("hidden"); return; }
+    const delivery_date = dEl.value;
+    if (!delivery_date) { err.textContent = "Pick your preferred delivery date."; err.classList.remove("hidden"); dEl.focus(); return; }
     btn.disabled = true; err.classList.add("hidden");
     try {
       const r = await api("/orders", { method: "POST", body: {
-        items, delivery_address: document.getElementById("oAddr").value, notes: document.getElementById("oNotes").value } });
+        items, delivery_date, delivery_address: document.getElementById("oAddr").value, notes: document.getElementById("oNotes").value } });
       main.innerHTML = `<div class="card" style="max-width:620px;text-align:center;padding:30px 16px">
         <div style="font-size:40px">✅</div><h2>Order received!</h2>
         <p>Your order number is <b>${esc(r.order_no)}</b>.</p>
+        <p>Preferred delivery: <b>${esc(day(delivery_date))}</b></p>
         <p class="muted small">We'll confirm it shortly. You can follow its status under My Orders.</p>
         <button class="btn green" id="toOrders">View My Orders</button></div>`;
       document.getElementById("toOrders").addEventListener("click", () => go("orders"));
