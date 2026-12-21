@@ -64,7 +64,7 @@ model maps cleanly onto Postgres+Prisma if/when you want to migrate.
   - **📝 New Memo**: Date, To, From, CC (optional), Subject and the Message. The **Control No.** is assigned on save:
     **GUFC-YYYY-MM-001** (all digits, e.g. GUFC-2026-12-001), the number restarting at 001 every month (by the memo date).
   - **View / Print** prints it on the letterhead (logo, GREAT UNLI FOOD CORP.) with the signatories at the bottom:
-    *Noted by* Brando F. Rivera (General Manager), Rose Marie Santos (DBV - Administrative Head), Rosallia Domingo
+    *Noted by* Brando F. Rivera (General Manager), Rose Marie Santos (DBV - Administrative Head), Rosalia Domingo
     (DBV - Accounting Manager); *Approved by* Xandrei Luigi Cruz (CEDO).
   - **Edit** changes the content (the control number and date stay). Nothing is deleted: **Cancel memo** with a reason
     (prints with a CANCELLED mark). Search by control no. / subject / to / from / message, filter by month and status.

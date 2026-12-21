@@ -7,7 +7,7 @@
 const MEMO_NOTED_BY = [
   ["Brando F. Rivera", "General Manager"],
   ["Rose Marie Santos", "DBV - Administrative Head"],
-  ["Rosallia Domingo", "DBV - Accounting Manager"],
+  ["Rosalia Domingo", "DBV - Accounting Manager"],
 ];
 const MEMO_APPROVED_BY = [["Xandrei Luigi Cruz", "CEDO"]];
 
