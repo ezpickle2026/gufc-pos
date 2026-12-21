@@ -32,6 +32,30 @@ model maps cleanly onto Postgres+Prisma if/when you want to migrate.
 
 ## What's new in this update
 
+- **Analysis (new page under *Reports & Admin*): Accounts Payment Efficiency, Sales Performance, Product
+  Performance and Expenses — with Excel, PDF report and PowerPoint exports.**
+  - Who: **Accounting, Manager, Admin / Operation Head**, or any role given *Analysis* in Manage Roles (a role
+    outside finance only sees its own location). Choose the **period** (This month, Last month, Last 30 days,
+    This / Last quarter, This / Last year or custom dates) and the **location**. Every figure is compared with the
+    previous period of the same length.
+  - **Payment Efficiency** (accounts / receivables): collected on accounts, charged to accounts, % of the period's
+    invoices already paid, **on-time payment rate** (paid by the due date), **average days to pay**, **DSO**,
+    outstanding and overdue today, aging (current, 1-30, 31-60, 61-90, over 90 days past due), how late collections
+    came in, collections by payment method, and a **per-customer rating** (Good / Watch / Poor) to know who to follow up.
+  - **Sales Performance**: net sales, transactions, average sale, units, cash vs charge sales, discounts, voids;
+    per day / month trend, by location, customer category, cashier, top customers and average per weekday.
+  - **Product Performance**: units, gross / net revenue, average price, **estimated gross profit and margin** (at
+    the current product cost), share of revenue, growth vs previous period, **ABC class** (A = products making 80%
+    of revenue), stock on hand, by type of sale (refill / with cylinder / swap) and active products not sold.
+  - **Expenses**: total (approved + for review + not yet submitted; rejected and cancelled are shown but not
+    counted), **expenses vs net sales %**, by category, location, employee and payee, per day / month, largest
+    expenses and funds released by Accounting.
+  - Each analysis shows KPI tiles, **key findings** written in plain language, charts and tables.
+  - **Exports** for the open tab or the **Complete report (all 4)**: **Excel** (summary sheet + data tables +
+    native Excel charts), **PDF report** (letterhead, KPIs, findings, charts, tables) and **PowerPoint**
+    (16:9 deck: title, agenda, KPI slide, key findings, editable charts and top-rows tables per analysis). Every
+    export is in the Audit Log.
+
 - **Monthly Cashback for MRTO, ERTO and Solus customers (applied as a discount on their next orders).**
   - Tanks bought in a month earn a cashback **per 11kg tank** by tier: **51–150 tanks = ₱20/tank, 151–250 = ₱40/tank,
     251 and above = ₱60/tank** (e.g. 151 tanks in December = 151 × ₱40 = ₱6,040). Only completed, non-voided sales count.
@@ -751,6 +775,8 @@ gufc-pos/
   db.py               SQLite schema + connection helper
   seed.py             Demo data (locations, products, users, customers, stock)
   requirements.txt
+  analytics.py        Analysis module: payment efficiency, sales, product, expense figures
+  analytics_export.py Analysis exports: Excel (with charts), PDF report, PowerPoint deck
   Procfile             Railway/gunicorn start command
   .env.example
   static/
