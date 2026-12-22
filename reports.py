@@ -1019,3 +1019,139 @@ def supplier_certificate_pdf(customer, issued_date, filename):
     writer.write(out)
     out.seek(0)
     return send_file(out, as_attachment=False, download_name=filename, mimetype="application/pdf")
+
+
+# ---------------------------------------------------------------- LPG supply proposal (one page)
+
+COMPANY_ADDRESS = "3rd Flr. Xeland Bldg., Guerilla St., Brgy. Sto. Niño, Marikina City, Metro Manila"
+COMPANY_PHONE = "Tel. No. 8948-1528"
+
+
+def lpg_proposal_pdf(proposal, prospect, filename):
+    """LPG Supply Proposal for a projected client: always exactly one letter
+    page (the content is scaled down if it is too long to fit)."""
+    from reportlab.pdfgen import canvas as rl_canvas
+    from reportlab.platypus import KeepInFrame
+
+    muted, line = colors.HexColor("#6b7785"), colors.HexColor("#d5dce3")
+    x = lambda v: _xml_escape(str(v or "")).replace("\n", "<br/>")
+    day = lambda v: f"{datetime.strptime(v, '%Y-%m-%d'):%B} {int(v[8:10])}, {v[:4]}"
+    num = lambda v: f"{v:,.2f}".rstrip("0").rstrip(".")
+    st = lambda name, size=10, **kw: ParagraphStyle(name, fontName=kw.pop("font", "Helvetica"), fontSize=size,
+                                                    leading=kw.pop("leading", size * 1.4), **kw)
+    body, small = st("PrBody"), st("PrSmall", 8.5, textColor=muted)
+    head = st("PrHead", 11, font="Helvetica-Bold", textColor=BLUE, spaceBefore=13, spaceAfter=5)
+
+    w, h = letter
+    margin, band = 48, 84
+    avail = w - 2 * margin
+    buf = io.BytesIO()
+    c = rl_canvas.Canvas(buf, pagesize=letter)
+    c.setTitle(f"LPG Supply Proposal {proposal['proposal_no']}")
+    c.setAuthor("Great Unli Food Corp.")
+
+    # Letterhead
+    c.setFillColor(BLUE)
+    c.rect(0, h - band, w, band, stroke=0, fill=1)
+    c.setFillColor(GREEN)
+    c.rect(0, h - band - 4, w, 4, stroke=0, fill=1)
+    text_x = margin
+    if os.path.exists(LOGO_PATH):
+        c.setFillColor(colors.white)
+        c.roundRect(margin, h - band + 13, 58, 58, 8, stroke=0, fill=1)
+        c.drawImage(LOGO_PATH, margin + 4, h - band + 17, 50, 50, preserveAspectRatio=True, mask="auto")
+        text_x += 72
+    c.setFillColor(colors.white)
+    c.setFont("Helvetica-Bold", 17)
+    c.drawString(text_x, h - 36, "GREAT UNLI FOOD CORP.")
+    c.setFont("Helvetica", 9.5)
+    c.drawString(text_x, h - 50, "Solane LPG Distributor")
+    c.setFont("Helvetica", 8)
+    c.drawString(text_x, h - 64, f"{COMPANY_ADDRESS}  |  {COMPANY_PHONE}")
+
+    # Title, who it is for, and the reference
+    to = [f"<b>{x(prospect['business_name'])}</b>"]
+    person = ", ".join(v for v in (prospect["contact_person"], prospect["contact_position"]) if v)
+    to += [x(v) for v in (person, prospect["address"],
+                          "  |  ".join(v for v in (prospect["phone"], prospect["email"]) if v)) if v]
+    ref = [("Proposal No.", proposal["proposal_no"]), ("Date", day(proposal["proposal_date"])),
+           ("Valid until", day(proposal["valid_until"]))]
+    top = Table([[Paragraph("Prepared for", small), ""],
+                 [Paragraph("<br/>".join(to), body),
+                  Table([[Paragraph(k, small), Paragraph(f"<b>{x(v)}</b>", st("PrRef", 9.5))] for k, v in ref],
+                        colWidths=[62, 118], style=[("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                                                    ("TOPPADDING", (0, 0), (-1, -1), 1.5),
+                                                    ("BOTTOMPADDING", (0, 0), (-1, -1), 1.5)])]],
+                colWidths=[avail - 190, 190],
+                style=[("VALIGN", (0, 0), (-1, -1), "TOP"), ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                       ("RIGHTPADDING", (0, 0), (-1, -1), 0), ("TOPPADDING", (0, 0), (-1, -1), 0),
+                       ("BOTTOMPADDING", (0, 0), (-1, -1), 2)])
+    flow = [Paragraph("LPG SUPPLY PROPOSAL", st("PrTitle", 20, font="Helvetica-Bold", textColor=BLUE, spaceAfter=8)),
+            top, Spacer(1, 10)]
+    if proposal["intro"]:
+        flow.append(Paragraph(x(proposal["intro"]), body))
+
+    # The offer
+    items = proposal["items"]
+    with_qty = any(i["qty"] for i in items)
+    rows = [["Product", "Price"] + (["Est. usage / month", "Est. amount / month"] if with_qty else [])]
+    for i in items:
+        row = [i["product"], f"PHP {i['price']:,.2f} / {i['unit']}"]
+        if with_qty:
+            unit = i["unit"] if i["unit"] == "kg" or i["qty"] == 1 else "tanks"
+            row += [f"{num(i['qty'])} {unit}", f"PHP {i['qty'] * i['price']:,.2f}"] if i["qty"] else ["-", "-"]
+        rows.append(row)
+    total = len(items) > 1 and all(i["qty"] for i in items)
+    if total:
+        rows.append(["Estimated total per month", "", "", f"PHP {sum(i['qty'] * i['price'] for i in items):,.2f}"])
+    widths = [avail - 330, 115, 100, 115] if with_qty else [avail - 160, 160]
+    tbl = Table(_cells(rows, 9.5, right_cols=range(1, len(rows[0])), bold_rows=(-1,) if total else (),
+                       bold_cols=(1,)), colWidths=widths)
+    tbl.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), BLUE), ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, LIGHT_GRAY]),
+        ("LINEBELOW", (0, 1), (-1, -1), 0.5, line), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("TOPPADDING", (0, 0), (-1, -1), 6), ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+        ("LEFTPADDING", (0, 0), (-1, -1), 8), ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+    ] + ([("SPAN", (0, -1), (2, -1)), ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#e8f5ee"))] if total else [])))
+    flow += [Paragraph("Our offer", head), tbl]
+
+    if proposal["terms"]:
+        flow.append(Paragraph("Terms", head))
+        flow += [Paragraph(f"•&nbsp;&nbsp;{x(ln)}", st("PrTerm", 9.5, leftIndent=11, firstLineIndent=-11, spaceAfter=2))
+                 for ln in proposal["terms"].split("\n")]
+
+    # Signatures, fixed at the bottom of the page
+    sig_top = 142
+    half = (avail - 40) / 2
+    blocks = [("Prepared by", proposal["prepared_by"],
+               " | ".join(v for v in (proposal["prepared_position"], proposal["prepared_contact"]) if v)
+               or "Great Unli Food Corp."),
+              ("Accepted by", "", "Signature over printed name / Date")]
+    for n, (label, name, sub) in enumerate(blocks):
+        x0 = margin + n * (half + 40)
+        c.setFillColor(muted); c.setFont("Helvetica", 8.5)
+        c.drawString(x0, sig_top - 14, label)
+        c.setFillColor(colors.black)
+        for text, font, size, y in ((name, "Helvetica-Bold", 10, sig_top - 52), (sub, "Helvetica", 8.5, sig_top - 67)):
+            while size > 5 and stringWidth(text, font, size) > half:
+                size -= 0.25
+            c.setFont(font, size)
+            c.drawString(x0, y, text)
+        c.setStrokeColor(colors.black); c.setLineWidth(0.6)
+        c.line(x0, sig_top - 56, x0 + half, sig_top - 56)
+    c.setFillColor(GREEN)
+    c.rect(0, 0, w, 10, stroke=0, fill=1)
+    c.setFillColor(muted); c.setFont("Helvetica", 8)
+    c.drawCentredString(w / 2, 22, "We look forward to serving you. Thank you!")
+
+    room = h - band - 4 - 20 - sig_top - 6
+    # One fixed-width cell, so text and tables shrink together and stay aligned.
+    page = Table([[flow]], colWidths=[avail], hAlign="LEFT",
+                 style=[(p, (0, 0), (-1, -1), 0) for p in ("LEFTPADDING", "RIGHTPADDING", "TOPPADDING", "BOTTOMPADDING")])
+    content = KeepInFrame(avail, room, [page], mode="shrink")
+    _, used = content.wrapOn(c, avail, room)
+    content.drawOn(c, margin, sig_top + 6 + room - used)
+    c.showPage()
+    c.save()
+    buf.seek(0)
+    return send_file(buf, as_attachment=False, download_name=filename, mimetype="application/pdf")

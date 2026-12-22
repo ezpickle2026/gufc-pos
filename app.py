@@ -19,7 +19,7 @@ from db import get_db, init_db, close_request_connections, ADMIN_LIKE_ROLES
 from reports import (xlsx_response, pdf_table_response, sections_pdf_response, sections_xlsx_response, soa_pdf_response, supplier_certificate_pdf, commercial_billing_pdf, eod_pdf_response,
                      eod_xlsx_response, swapped_pdf_response, swapped_xlsx_response,
                      customer_growth_pdf_response, customer_growth_xlsx_response,
-                     customer_kg_pdf_response, customer_kg_xlsx_response)
+                     customer_kg_pdf_response, customer_kg_xlsx_response, lpg_proposal_pdf)
 from analytics import (BUILDERS as ANALYSIS_BUILDERS, Period as AnalysisPeriod, build_all as build_all_analyses,
                        parse_period as parse_analysis_period)
 from analytics_export import xlsx_analysis_response, pdf_analysis_response, pptx_analysis_response
@@ -3424,7 +3424,7 @@ RESET_TRANSACTION_TABLES = [
     "hauling_schedule_items", "hauling_schedule",
     "booked_order_items", "booked_orders",
     "incident_report_attachments", "incident_reports",
-    "staff_schedule",
+    "staff_schedule",  # page removed; old shifts are still cleared
     "audit_logs",
 ]
 
@@ -3446,9 +3446,9 @@ def _reset_counts(conn):
         "commercial_deliveries": c("SELECT COUNT(*) FROM commercial_deliveries"),
         "hauling": c("SELECT COUNT(*) FROM hauling_schedule"),
         "incident_reports": c("SELECT COUNT(*) FROM incident_reports"),
-        "staff_schedule": c("SELECT COUNT(*) FROM staff_schedule"),
         "audit_logs": c("SELECT COUNT(*) FROM audit_logs"),
         "customers": c("SELECT COUNT(*) FROM customers"),
+        "prospects": c("SELECT COUNT(*) FROM prospects"),
         "other_users": conn.execute("SELECT COUNT(*) FROM users WHERE id<>?", (me,)).fetchone()[0],
         "employees": c("SELECT COUNT(*) FROM employees"),
         "vehicles": c("SELECT COUNT(*) FROM vehicles"),
@@ -3550,6 +3550,8 @@ def system_reset():
         if wipe_customers:
             conn.execute("DELETE FROM customer_accounts")
             conn.execute("DELETE FROM customers")
+            conn.execute("DELETE FROM prospect_proposals")
+            conn.execute("DELETE FROM prospects")
 
         if wipe_discounts:
             conn.execute("DELETE FROM discounts")
@@ -3570,7 +3572,7 @@ def system_reset():
         if wipe_staff_fleet:
             emptied += ["employees", "vehicles"]
         if wipe_customers:
-            emptied += ["customer_accounts", "customers"]
+            emptied += ["customer_accounts", "customers", "prospect_proposals", "prospects"]
         if wipe_discounts:
             emptied.append("discounts")
         if wipe_products:
@@ -3579,7 +3581,7 @@ def system_reset():
 
         wiped = ["transactions", "stock"]
         if wipe_customers:
-            wiped.append("customers")
+            wiped.append("customers & projected clients")
         if wipe_users:
             wiped.append("other users")
         if wipe_staff_fleet:
@@ -9879,11 +9881,10 @@ def update_employee(eid):
 @roles_or_module_required("ADMIN", "MANAGER", module="employees")
 def delete_employee(eid):
     conn = get_db()
-    sched_count = conn.execute("SELECT COUNT(*) c FROM staff_schedule WHERE employee_id=?", (eid,)).fetchone()["c"]
-    if sched_count:
-        conn.close()
-        return jsonify(error=f"This employee has {sched_count} schedule entr(y/ies) on record — remove those first"), 400
     try:
+        # Old shifts of the removed Staff Schedule page: no screen shows them
+        # any more, so they must not block deleting the employee.
+        conn.execute("DELETE FROM staff_schedule WHERE employee_id=?", (eid,))
         cur = conn.execute("DELETE FROM employees WHERE id=?", (eid,))
     except sqlite3.IntegrityError:
         conn.close()
@@ -9895,95 +9896,6 @@ def delete_employee(eid):
     conn.commit()
     conn.close()
     return jsonify(ok=True)
-
-
-# ---------------------------------------------------------------- staff schedule
-# Admin/Manager create and edit; everyone logged in can view (staff checking their own shifts).
-
-@app.get("/api/staff-schedule")
-@login_required
-def list_staff_schedule():
-    date_from = request.args.get("from")
-    date_to = request.args.get("to")
-    conn = get_db()
-    sql = """SELECT ss.*, e.name employee_name, l.name location_name FROM staff_schedule ss
-              JOIN employees e ON e.id=ss.employee_id LEFT JOIN locations l ON l.id=ss.location_id WHERE 1=1"""
-    params = []
-    if date_from:
-        sql += " AND ss.shift_date >= ?"; params.append(date_from)
-    if date_to:
-        sql += " AND ss.shift_date <= ?"; params.append(date_to)
-    sql += " ORDER BY ss.shift_date, ss.shift_start"
-    rows = conn.execute(sql, params).fetchall()
-    conn.close()
-    return jsonify([dict(r) for r in rows])
-
-
-@app.post("/api/staff-schedule")
-@roles_required("ADMIN", "MANAGER")
-def create_staff_schedule():
-    d = request.get_json(force=True)
-    if not d.get("employee_id") or not d.get("shift_date"):
-        return jsonify(error="employee_id and shift_date are required"), 400
-    conn = get_db()
-    cur = conn.execute(
-        """INSERT INTO staff_schedule (employee_id, shift_date, shift_start, shift_end, location_id, notes, created_by)
-           VALUES (?,?,?,?,?,?,?)""",
-        (d["employee_id"], d["shift_date"], d.get("shift_start", ""), d.get("shift_end", ""),
-         d.get("location_id") or None, d.get("notes", ""), session["user"]["id"]),
-    )
-    audit(conn, "CREATE", "STAFF_SCHEDULE", cur.lastrowid)
-    conn.commit()
-    conn.close()
-    return jsonify(id=cur.lastrowid), 201
-
-
-@app.delete("/api/staff-schedule/<int:sid>")
-@roles_required("ADMIN", "MANAGER")
-def delete_staff_schedule(sid):
-    conn = get_db()
-    try:
-        cur = conn.execute("DELETE FROM staff_schedule WHERE id=?", (sid,))
-    except sqlite3.IntegrityError:
-        conn.close()
-        return jsonify(error="Can't delete — this schedule entry has related records and can't be deleted."), 400
-    if cur.rowcount == 0:
-        conn.close()
-        return jsonify(error="Not found"), 404
-    audit(conn, "DELETE", "STAFF_SCHEDULE", sid)
-    conn.commit()
-    conn.close()
-    return jsonify(ok=True)
-
-
-# ---------------------------------------------------------------- employee KPI (Admin + Manager)
-# Built from real, already-tracked data: each cashier's own sales. No separate
-# data-entry step required — pulls straight from the sales table.
-
-@app.get("/api/reports/employee-kpi")
-@roles_or_module_required("ADMIN", "MANAGER", module="kpi")
-def employee_kpi():
-    date_from = request.args.get("from")
-    date_to = request.args.get("to")
-    conn = get_db()
-    sql = """SELECT u.id user_id, u.name, u.role, l.name location_name,
-                     COUNT(s.id) transaction_count, COALESCE(SUM(s.total),0) total_sales,
-                     COALESCE(AVG(s.total),0) avg_sale_value,
-                     COALESCE(SUM((SELECT SUM(qty) FROM sale_items si WHERE si.sale_id=s.id)),0) total_items_sold
-              FROM users u LEFT JOIN locations l ON l.id=u.location_id
-              LEFT JOIN sales s ON s.user_id=u.id AND s.status='COMPLETED' AND s.is_opening_balance=0 AND s.is_billing=0"""
-    params = []
-    conds = []
-    if date_from:
-        conds.append("date(s.ts) >= date(?)"); params.append(date_from)
-    if date_to:
-        conds.append("date(s.ts) <= date(?)"); params.append(date_to)
-    if conds:
-        sql += " AND " + " AND ".join(conds)
-    sql += " WHERE u.role IN ('ATTENDANT','ADMIN') GROUP BY u.id ORDER BY total_sales DESC"
-    rows = conn.execute(sql, params).fetchall()
-    conn.close()
-    return jsonify([dict(r) for r in rows])
 
 
 # ---------------------------------------------------------------- expense fund
@@ -12193,6 +12105,331 @@ def export_lpg_prices():
                                      notes=["Best price is the 50kg price offered to commercial clients. "
                                             "Margin = price less the plant cost in effect on that date."])
     return sections_xlsx_response(tables, f"lpg-prices-{stamp}.xlsx", title=f"LPG Price Movement - {period}")
+
+
+# ---------------------------------------------------------------- projected clients (prospects)
+# Businesses the sales team wants to win: contact details, the LPG brand they
+# use now, average monthly usage and a pin on the map, plus a ready one-page
+# LPG Supply Proposal. Products and prices on a proposal are the offer to that
+# client only; they never change the POS price.
+
+PROSPECT_STATUSES = ("NEW", "CONTACTED", "PROPOSAL SENT", "NEGOTIATION", "WON", "LOST")
+PROSPECT_TEXT_FIELDS = {  # field: longest text kept
+    "business_name": 120, "contact_person": 120, "contact_position": 80, "phone": 60, "email": 120, "address": 250,
+    "business_type": 80, "category": 60, "current_brand": 80, "current_supplier": 120, "current_price": 80,
+    "handled_by": 80, "notes": 1000,
+}
+PROSPECT_USAGE = {"usage_1_4": 1.4, "usage_11": 11, "usage_50": 50, "usage_other_kg": 1}  # field: kg each
+PROPOSAL_MAX_ITEMS = 8
+PROPOSAL_UNITS = ("tank", "kg")
+PROPOSAL_INTRO = ("Thank you for the opportunity to present our LPG supply proposal. Great Unli Food Corp. is a Solane "
+                  "LPG distributor, and we would be glad to supply the LPG requirements of your business with the "
+                  "products and prices below.")
+PROPOSAL_TERMS = ("Delivery: to your business address, on an agreed schedule or on order.\n"
+                  "Payment: cash on delivery. Credit terms are subject to approval.\n"
+                  "Prices are in Philippine Peso and may change after the validity date of this proposal.")
+
+
+def _clean_text(v, limit):
+    return ("" if v is None else str(v)).strip()[:limit]
+
+
+def _nonneg_number(v, label):
+    """0 for blank. Raises ValueError for anything that isn't a sensible number."""
+    if v is None or str(v).strip() == "":
+        return 0.0
+    try:
+        n = float(v)
+    except (TypeError, ValueError):
+        raise ValueError(f"{label}: enter a valid number")
+    if not 0 <= n < 1e7:  # also refuses NaN and infinity
+        raise ValueError(f"{label}: enter a valid number")
+    return round(n, 2)
+
+
+def _iso_date(v, label, required=True):
+    v = _clean_text(v, 20)
+    if not v and not required:
+        return None
+    try:
+        return datetime.strptime(v, "%Y-%m-%d").date().isoformat()
+    except ValueError:
+        raise ValueError(f"{label}: choose a date")
+
+
+def _prospect_fields(d):
+    """Validated column values of a prospect. Raises ValueError."""
+    if not isinstance(d, dict):
+        raise ValueError("Nothing to save")
+    out = {k: _clean_text(d.get(k), n) for k, n in PROSPECT_TEXT_FIELDS.items()}
+    if not out["business_name"]:
+        raise ValueError("Client / business name is required")
+    out["status"] = d.get("status") or "NEW"
+    if out["status"] not in PROSPECT_STATUSES:
+        raise ValueError("Unknown status")
+    for k in PROSPECT_USAGE:
+        out[k] = _nonneg_number(d.get(k), "Average usage")
+    out["follow_up_date"] = _iso_date(d.get("follow_up_date"), "Follow-up date", required=False)
+    out["latitude"] = out["longitude"] = None
+    if d.get("latitude") not in (None, "") or d.get("longitude") not in (None, ""):
+        lat, lng, err = _parse_coords(d)
+        if err:
+            raise ValueError("That map location doesn't look right. Pin it again.")
+        out["latitude"], out["longitude"] = round(lat, 7), round(lng, 7)
+    return out
+
+
+def _prospect_out(r):
+    x = dict(r)
+    x["monthly_kg"] = round(sum(r[k] * kg for k, kg in PROSPECT_USAGE.items()), 2)
+    x["created_at"], x["updated_at"] = _local_ts(r["created_at"]), _local_ts(r["updated_at"])
+    return x
+
+
+@app.get("/api/prospects")
+@roles_or_module_required("ADMIN", module="prospects")
+def list_prospects():
+    conn = get_db()
+    rows = conn.execute("""SELECT p.*, (SELECT COUNT(*) FROM prospect_proposals pp WHERE pp.prospect_id=p.id) proposal_count
+                           FROM prospects p ORDER BY p.business_name COLLATE NOCASE""").fetchall()
+    cats = [r["name"] for r in conn.execute("SELECT name FROM customer_categories ORDER BY name")]
+    conn.close()
+    return jsonify(prospects=[_prospect_out(r) for r in rows], statuses=PROSPECT_STATUSES, categories=cats,
+                   today=_memo_local_today())
+
+
+@app.post("/api/prospects")
+@roles_or_module_required("ADMIN", module="prospects")
+def create_prospect():
+    try:
+        f = _prospect_fields(request.get_json(silent=True))
+    except ValueError as e:
+        return jsonify(error=str(e)), 400
+    f["created_by_name"] = session["user"]["name"]
+    conn = get_db()
+    cur = conn.execute(f"INSERT INTO prospects ({', '.join(f)}) VALUES ({', '.join('?' * len(f))})", list(f.values()))
+    audit(conn, "CREATE", "PROSPECTS", cur.lastrowid, f["business_name"])
+    conn.commit()
+    conn.close()
+    return jsonify(id=cur.lastrowid), 201
+
+
+@app.put("/api/prospects/<int:pid>")
+@roles_or_module_required("ADMIN", module="prospects")
+def update_prospect(pid):
+    try:
+        f = _prospect_fields(request.get_json(silent=True))
+    except ValueError as e:
+        return jsonify(error=str(e)), 400
+    conn = get_db()
+    old = conn.execute("SELECT * FROM prospects WHERE id=?", (pid,)).fetchone()
+    if not old:
+        conn.close()
+        return jsonify(error="Not found"), 404
+    changed = [k for k in f if (old[k] if old[k] is not None else "") != (f[k] if f[k] is not None else "")]
+    conn.execute(f"UPDATE prospects SET {', '.join(k + '=?' for k in f)}, updated_at=datetime('now'), updated_by_name=? "
+                 "WHERE id=?", [*f.values(), session["user"]["name"], pid])
+    audit(conn, "UPDATE", "PROSPECTS", pid, f"{f['business_name']}: " + (
+        ", ".join(f"status {old['status']} -> {f['status']}" if k == "status" else k for k in changed) or "no change"))
+    conn.commit()
+    conn.close()
+    return jsonify(ok=True)
+
+
+@app.delete("/api/prospects/<int:pid>")
+@roles_or_module_required("ADMIN", module="prospects")
+def delete_prospect(pid):
+    conn = get_db()
+    r = conn.execute("SELECT business_name FROM prospects WHERE id=?", (pid,)).fetchone()
+    if not r:
+        conn.close()
+        return jsonify(error="Not found"), 404
+    n = conn.execute("DELETE FROM prospect_proposals WHERE prospect_id=?", (pid,)).rowcount
+    conn.execute("DELETE FROM prospects WHERE id=?", (pid,))
+    audit(conn, "DELETE", "PROSPECTS", pid, f"{r['business_name']} ({n} proposal(s))")
+    conn.commit()
+    conn.close()
+    return jsonify(ok=True)
+
+
+def _proposal_out(r):
+    x = dict(r)
+    x["items"] = json.loads(r["items"])
+    x["created_at"] = _local_ts(r["created_at"])
+    return x
+
+
+def _proposal_catalog(conn):
+    """Products that can be put on a proposal, with a starting price each: the
+    50kg best price from LPG Price Movement when there is one, else the POS
+    price. 50kg products with a price per kg are offered per kg too."""
+    best = conn.execute("""SELECT price FROM lpg_prices WHERE status='ACTIVE' AND size='50' AND kind='BEST'
+                           AND effective_date<=? ORDER BY effective_date DESC, id DESC LIMIT 1""",
+                        (_memo_local_today(),)).fetchone()
+    out = []
+    for p in conn.execute("SELECT * FROM products WHERE active=1 ORDER BY name"):
+        size = product_kg_size(p["name"], p["sku"])
+        use_best = bool(best) and size == 50
+        out.append({"product": p["name"], "unit": "tank", "size": size,
+                    "price": best["price"] if use_best else p["price"],
+                    "source": "50kg best price" if use_best else "POS price"})
+        if size == 50 and p["price_per_kg"]:
+            out.append({"product": f"{p['name']} (per kg)", "unit": "kg", "size": size, "price": p["price_per_kg"],
+                        "source": "price per kg"})
+    return out
+
+
+@app.get("/api/prospects/<int:pid>/proposals")
+@roles_or_module_required("ADMIN", module="prospects")
+def list_proposals(pid):
+    """Saved proposals of one prospect, the product list, and a ready draft
+    based on the client's monthly usage."""
+    conn = get_db()
+    p = conn.execute("SELECT * FROM prospects WHERE id=?", (pid,)).fetchone()
+    if not p:
+        conn.close()
+        return jsonify(error="Not found"), 404
+    rows = conn.execute("SELECT * FROM prospect_proposals WHERE prospect_id=? ORDER BY id DESC", (pid,)).fetchall()
+    catalog = _proposal_catalog(conn)
+    # The person's own signature details, from the last proposal they made.
+    me = session["user"]["name"]
+    mine = conn.execute("""SELECT prepared_by, prepared_position, prepared_contact FROM prospect_proposals
+                           WHERE created_by_name=? ORDER BY id DESC LIMIT 1""", (me,)).fetchone()
+    conn.close()
+
+    def offer(size, unit, qty):
+        hit = next((c for c in catalog if c["size"] == size and c["unit"] == unit and c["price"] > 0), None)
+        return [{"product": hit["product"], "unit": unit, "qty": qty or None, "price": hit["price"]}] if hit else []
+
+    items = []
+    for key, size in (("usage_1_4", 1.4), ("usage_11", 11), ("usage_50", 50)):
+        if p[key]:
+            items += offer(size, "tank", p[key])
+    if p["usage_other_kg"]:
+        items += offer(50, "kg", p["usage_other_kg"])
+    if not items:
+        items = offer(11, "tank", None) + offer(50, "tank", None)
+    today = _memo_local_today()
+    draft = {"proposal_date": today,
+             "valid_until": (datetime.strptime(today, "%Y-%m-%d") + timedelta(days=30)).date().isoformat(),
+             "items": items, "intro": PROPOSAL_INTRO, "terms": PROPOSAL_TERMS,
+             "prepared_by": mine["prepared_by"] if mine else me,
+             "prepared_position": mine["prepared_position"] if mine else "",
+             "prepared_contact": mine["prepared_contact"] if mine else ""}
+    return jsonify(proposals=[_proposal_out(r) for r in rows], catalog=catalog, draft=draft,
+                   max_items=PROPOSAL_MAX_ITEMS)
+
+
+def _proposal_fields(d):
+    """Validated column values of a proposal. Raises ValueError. The limits
+    keep the printout readable on its single page."""
+    if not isinstance(d, dict):
+        raise ValueError("Nothing to save")
+    items = []
+    for it in d.get("items") if isinstance(d.get("items"), list) else []:
+        if not isinstance(it, dict):
+            raise ValueError("Unknown product line")
+        name = _clean_text(it.get("product"), 100)
+        if not name:
+            if it.get("price") not in (None, "", 0) or it.get("qty") not in (None, "", 0):
+                raise ValueError("Type or choose the product on every line")
+            continue
+        price = _nonneg_number(it.get("price"), f"{name} price")
+        if not price:
+            raise ValueError(f"{name}: enter the price")
+        unit = it.get("unit") or "tank"
+        if unit not in PROPOSAL_UNITS:
+            raise ValueError(f"{name}: unknown unit")
+        items.append({"product": name, "unit": unit, "price": price,
+                      "qty": _nonneg_number(it.get("qty"), f"{name} quantity") or None})
+    if not items:
+        raise ValueError("Add at least one product")
+    if len(items) > PROPOSAL_MAX_ITEMS:
+        raise ValueError(f"Up to {PROPOSAL_MAX_ITEMS} products fit on the one-page proposal")
+    out = {"proposal_date": _iso_date(d.get("proposal_date"), "Proposal date"),
+           "valid_until": _iso_date(d.get("valid_until"), "Valid until"), "items": json.dumps(items)}
+    if out["valid_until"] < out["proposal_date"]:
+        raise ValueError("Valid until must not be before the proposal date")
+    for k, label, chars, lines in (("intro", "Opening message", 700, 8), ("terms", "Terms", 900, 10)):
+        text = "\n".join(ln.strip() for ln in _clean_text(d.get(k), 5000).splitlines() if ln.strip())
+        if len(text) > chars or text.count("\n") >= lines:
+            raise ValueError(f"{label} is too long for the one-page proposal (up to {chars} characters, {lines} lines)")
+        out[k] = text
+    for k in ("prepared_by", "prepared_position", "prepared_contact"):
+        out[k] = _clean_text(d.get(k), 80)
+    return out
+
+
+@app.post("/api/prospects/<int:pid>/proposals")
+@roles_or_module_required("ADMIN", module="prospects")
+def create_proposal(pid):
+    try:
+        f = _proposal_fields(request.get_json(silent=True))
+    except ValueError as e:
+        return jsonify(error=str(e)), 400
+    conn = get_db()
+    conn.execute("BEGIN IMMEDIATE")  # one number per proposal, even when two are saved together
+    p = conn.execute("SELECT business_name FROM prospects WHERE id=?", (pid,)).fetchone()
+    if not p:
+        conn.rollback()
+        return jsonify(error="Not found"), 404
+    f.update(prospect_id=pid, created_by_name=session["user"]["name"],
+             proposal_no=next_number(conn, "PROP", "prospect_proposals", "proposal_no"))
+    cur = conn.execute(f"INSERT INTO prospect_proposals ({', '.join(f)}) VALUES ({', '.join('?' * len(f))})",
+                       list(f.values()))
+    audit(conn, "CREATE", "PROPOSALS", cur.lastrowid, f"{f['proposal_no']} {p['business_name']}")
+    conn.commit()
+    conn.close()
+    return jsonify(id=cur.lastrowid, proposal_no=f["proposal_no"]), 201
+
+
+@app.put("/api/proposals/<int:rid>")
+@roles_or_module_required("ADMIN", module="prospects")
+def update_proposal(rid):
+    try:
+        f = _proposal_fields(request.get_json(silent=True))
+    except ValueError as e:
+        return jsonify(error=str(e)), 400
+    conn = get_db()
+    old = conn.execute("SELECT * FROM prospect_proposals WHERE id=?", (rid,)).fetchone()
+    if not old:
+        conn.close()
+        return jsonify(error="Not found"), 404
+    conn.execute(f"UPDATE prospect_proposals SET {', '.join(k + '=?' for k in f)}, updated_at=datetime('now'), "
+                 "updated_by_name=? WHERE id=?", [*f.values(), session["user"]["name"], rid])
+    offer = lambda s: ", ".join(f"{i['product']} {i['price']:,.2f}/{i['unit']}" for i in json.loads(s))
+    audit(conn, "UPDATE", "PROPOSALS", rid, old["proposal_no"] + (
+        f": {offer(old['items'])} -> {offer(f['items'])}" if old["items"] != f["items"] else ""))
+    conn.commit()
+    conn.close()
+    return jsonify(id=rid, proposal_no=old["proposal_no"])
+
+
+@app.delete("/api/proposals/<int:rid>")
+@roles_or_module_required("ADMIN", module="prospects")
+def delete_proposal(rid):
+    conn = get_db()
+    r = conn.execute("SELECT proposal_no FROM prospect_proposals WHERE id=?", (rid,)).fetchone()
+    if not r:
+        conn.close()
+        return jsonify(error="Not found"), 404
+    conn.execute("DELETE FROM prospect_proposals WHERE id=?", (rid,))
+    audit(conn, "DELETE", "PROPOSALS", rid, r["proposal_no"])
+    conn.commit()
+    conn.close()
+    return jsonify(ok=True)
+
+
+@app.get("/api/proposals/<int:rid>/pdf")
+@roles_or_module_required("ADMIN", module="prospects")
+def proposal_pdf(rid):
+    conn = get_db()
+    r = conn.execute("SELECT * FROM prospect_proposals WHERE id=?", (rid,)).fetchone()
+    p = conn.execute("SELECT * FROM prospects WHERE id=?", (r["prospect_id"],)).fetchone() if r else None
+    conn.close()
+    if not r:
+        return jsonify(error="Not found"), 404
+    return lpg_proposal_pdf(_proposal_out(r), dict(p), f"LPG-Supply-Proposal-{r['proposal_no']}.pdf")
 
 
 # ---------------------------------------------------------------- static frontend
