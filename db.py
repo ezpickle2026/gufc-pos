@@ -804,7 +804,10 @@ CREATE TABLE IF NOT EXISTS lpg_prices (
     effective_date TEXT NOT NULL,
     size TEXT NOT NULL,          -- '1.4' | '11' | '50'
     kind TEXT NOT NULL,          -- PLANT | SELLING | BEST (BEST = 50kg only)
-    price REAL NOT NULL,
+    price REAL NOT NULL,         -- the resulting price
+    mode TEXT NOT NULL DEFAULT 'BASE',  -- BASE (price typed in) | ADJUST (+/- on the price before it)
+    adjustment REAL,             -- ADJUST only
+    pos_status TEXT,             -- selling price adjustments: PENDING | APPLIED | REVERSED
     notes TEXT,
     status TEXT NOT NULL DEFAULT 'ACTIVE',  -- ACTIVE | CANCELLED
     created_at TEXT DEFAULT (datetime('now')),
@@ -813,7 +816,15 @@ CREATE TABLE IF NOT EXISTS lpg_prices (
     cancelled_by_name TEXT,
     cancel_reason TEXT
 );
-CREATE UNIQUE INDEX IF NOT EXISTS idx_lpg_prices_active ON lpg_prices(size, kind, effective_date) WHERE status='ACTIVE';
+
+-- POS products changed by a selling price adjustment (used to undo it).
+CREATE TABLE IF NOT EXISTS lpg_price_products (
+    entry_id INTEGER NOT NULL REFERENCES lpg_prices(id),
+    product_id INTEGER NOT NULL,
+    old_price REAL NOT NULL,
+    new_price REAL NOT NULL,
+    PRIMARY KEY (entry_id, product_id)
+);
 
 CREATE TABLE IF NOT EXISTS app_settings (
     key TEXT PRIMARY KEY,
@@ -1580,6 +1591,15 @@ def migrate_schema():
                 conn.execute("INSERT OR IGNORE INTO role_permissions (role_name, module_key) VALUES (?, 'lpg_prices')",
                              (role_name,))
         conn.execute("INSERT INTO schema_migrations (migration_key) VALUES (?)", (MIGRATION_KEY,))
+    # 49. LPG price adjustments (+/- on the price before) that also change the
+    #     POS price. Entries from before this are base prices.
+    for col, decl in (("mode", "TEXT NOT NULL DEFAULT 'BASE'"), ("adjustment", "REAL"), ("pos_status", "TEXT")):
+        if not _column_exists(conn, "lpg_prices", col):
+            conn.execute(f"ALTER TABLE lpg_prices ADD COLUMN {col} {decl}")
+    conn.execute("DROP INDEX IF EXISTS idx_lpg_prices_active")
+    conn.execute("""CREATE UNIQUE INDEX IF NOT EXISTS idx_lpg_prices_base ON lpg_prices(size, kind, effective_date)
+                    WHERE status='ACTIVE' AND mode='BASE'""")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_lpg_prices_pending ON lpg_prices(effective_date) WHERE pos_status='PENDING'")
     conn.commit()
 
     conn.close()
