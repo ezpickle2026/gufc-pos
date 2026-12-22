@@ -32,6 +32,19 @@ model maps cleanly onto Postgres+Prisma if/when you want to migrate.
 
 ## What's new in this update
 
+- **LPG Price Movement (new page under *Customers & Money*): plant cost, selling price and 50kg best price.**
+  - Tracks the **1.4kg, 11kg and 50kg** tanks separately: **Plant cost** and **Selling price** for all three, plus
+    **Best price** for the 50kg (the offer to commercial clients).
+  - Per size: current price, change from the previous one, **margin over plant cost** (flagged when below cost), a
+    movement chart, a summary for the period (start, end, lowest, highest) and the full history. Excel / PDF.
+  - **+ Record Price**: choose the effective date and fill in only the prices that changed. A future date shows as
+    *Upcoming* until it takes effect. A wrong entry is cancelled with a reason and recorded again; nothing is deleted
+    and everything is in the Audit Log.
+  - Recording and cancelling: **Accounting, Manager, Admin / Operation Head**. Any other role given *LPG Price
+    Movement* in Manage Roles can only view and export.
+  - **Monitoring only**: it does not change POS prices (set in *Products*). The page warns when the selling price here
+    differs from Products. The price history is kept by System Reset (Go Live).
+
 - **Analysis (new page under *Reports & Admin*): Accounts Payment Efficiency, Sales Performance, Product
   Performance and Expenses — with Excel, PDF report and PowerPoint exports.**
   - Who: **Accounting, Manager, Admin / Operation Head**, or any role given *Analysis* in Manage Roles (a role

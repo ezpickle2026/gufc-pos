@@ -11855,6 +11855,224 @@ def analysis_export(kind):
     return xlsx_analysis_response(data)
 
 
+# ---------------------------------------------------------------- LPG price movement
+# Plant cost and selling price of the 1.4kg, 11kg and 50kg tanks by effective
+# date, plus the 50kg best price (the lowest offer to commercial clients).
+# Monitoring only: the prices charged in the POS stay in Products. A price
+# stays in effect until the next one. Entries are never edited or deleted — a
+# wrong one is cancelled with a reason and recorded again.
+
+LPG_PRICE_ROLES = ("ADMIN", "MANAGER", "ACCOUNTING")  # record / cancel; the module alone is view only
+LPG_SIZES = {"1.4": ("PLANT", "SELLING"), "11": ("PLANT", "SELLING"), "50": ("PLANT", "SELLING", "BEST")}
+LPG_KIND_LABELS = {"PLANT": "Plant cost", "SELLING": "Selling price", "BEST": "Best price"}
+
+
+def _lpg_price_dates():
+    """(from, to) of the request; either may be None. Raises ValueError."""
+    out = []
+    for key in ("from", "to"):
+        v = (request.args.get(key) or "").strip()
+        try:
+            out.append(datetime.strptime(v, "%Y-%m-%d").date().isoformat() if v else None)
+        except ValueError:
+            raise ValueError("Dates must be YYYY-MM-DD")
+    if out[0] and out[1] and out[0] > out[1]:
+        raise ValueError("The From date must not be after the To date")
+    return out
+
+
+def _lpg_margins(prices):
+    """Selling and best price less the plant cost, where both are known."""
+    plant = prices.get("PLANT")
+    return {k: round(prices[k] - plant, 2) if plant is not None and prices.get(k) is not None else None
+            for k in ("SELLING", "BEST")}
+
+
+def build_lpg_prices(conn, date_from=None, date_to=None):
+    today = _memo_local_today()
+    rows = conn.execute("SELECT * FROM lpg_prices WHERE status='ACTIVE' ORDER BY effective_date, id").fetchall()
+    products = conn.execute("SELECT name, sku, price, cost FROM products WHERE active=1 AND price > 0 ORDER BY name").fetchall()
+    sizes = []
+    for size, kinds in LPG_SIZES.items():
+        running, latest, upcoming, opening, by_date = {}, {}, [], {}, {}
+        for r in rows:
+            if r["size"] != size:
+                continue
+            day, kind = r["effective_date"], r["kind"]
+            prev = running.get(kind)
+            entry = {"id": r["id"], "price": r["price"], "date": day, "previous": prev,
+                     "change": round(r["price"] - prev, 2) if prev is not None else None,
+                     "notes": r["notes"], "by": r["created_by_name"]}
+            running[kind] = r["price"]
+            if day <= today:
+                latest[kind] = entry
+            else:
+                upcoming.append({**entry, "kind": kind})
+            if date_from and day < date_from:
+                opening[kind] = r["price"]
+            elif not (date_to and day > date_to):
+                d = by_date.setdefault(day, {"date": day, "upcoming": day > today, "entries": {}})
+                d["entries"][kind] = entry
+                d["prices"] = dict(running)  # every price in effect from this date
+        for d in by_date.values():
+            d["margins"] = _lpg_margins(d["prices"])
+        timeline = list(by_date.values())
+        summary = {}
+        for k in kinds:
+            seen = [d["entries"][k]["price"] for d in timeline if k in d["entries"]]
+            seq = ([opening[k]] if k in opening else []) + seen
+            summary[k] = {"start": seq[0], "end": seq[-1], "change": round(seq[-1] - seq[0], 2),
+                          "low": min(seq), "high": max(seq), "entries": len(seen)} if seq else None
+        sizes.append({
+            "size": size, "label": f"{size}kg", "kinds": list(kinds), "current": latest,
+            "margins": _lpg_margins({k: e["price"] for k, e in latest.items()}),
+            "upcoming": upcoming, "opening": opening, "timeline": timeline, "summary": summary,
+            "products": [dict(p) for p in products if product_kg_size(p["name"], p["sku"]) == float(size)],
+        })
+    return {"today": today, "from": date_from, "to": date_to, "sizes": sizes}
+
+
+@app.get("/api/lpg-prices")
+@roles_or_module_required(*LPG_PRICE_ROLES, module="lpg_prices")
+def lpg_prices_view():
+    try:
+        date_from, date_to = _lpg_price_dates()
+    except ValueError as e:
+        return jsonify(error=str(e)), 400
+    conn = get_db()
+    data = build_lpg_prices(conn, date_from, date_to)
+    data["cancelled"] = [dict(r) for r in conn.execute(
+        "SELECT * FROM lpg_prices WHERE status='CANCELLED' ORDER BY cancelled_at DESC, id DESC LIMIT 100")]
+    conn.close()
+    role = session["user"]["role"]
+    data["can_edit"] = role in LPG_PRICE_ROLES or is_admin_like(role)
+    return jsonify(data)
+
+
+@app.post("/api/lpg-prices")
+@roles_required(*LPG_PRICE_ROLES)
+def record_lpg_prices():
+    """Body: {effective_date, notes, prices: {"50": {"PLANT": 4200, ...}}}.
+    Blank prices are skipped; everything is saved, or nothing."""
+    d = request.get_json(silent=True)
+    if not isinstance(d, dict) or not isinstance(d.get("prices"), dict):
+        return jsonify(error="Enter at least one price"), 400
+    try:
+        day = datetime.strptime(str(d.get("effective_date") or "").strip(), "%Y-%m-%d").date().isoformat()
+    except ValueError:
+        return jsonify(error="Choose the effective date"), 400
+    entries = []
+    for size, vals in d["prices"].items():
+        if size not in LPG_SIZES or not isinstance(vals, dict):
+            return jsonify(error="Unknown tank size"), 400
+        for kind, v in vals.items():
+            if kind not in LPG_SIZES[size]:
+                return jsonify(error=f"{size}kg has no such price type"), 400
+            if v is None or str(v).strip() == "":
+                continue
+            label = f"{size}kg {LPG_KIND_LABELS[kind].lower()}"
+            try:
+                price = round(float(v), 2)
+            except (TypeError, ValueError):
+                return jsonify(error=f"{label}: enter a valid number"), 400
+            if not 0 < price < 1e7:  # also refuses NaN and infinity
+                return jsonify(error=f"{label}: must be more than zero"), 400
+            entries.append((size, kind, price, label))
+    if not entries:
+        return jsonify(error="Enter at least one price"), 400
+    notes = str(d.get("notes") or "").strip()[:500] or None
+    conn = get_db()
+    try:
+        for size, kind, price, label in entries:
+            try:
+                cur = conn.execute(
+                    "INSERT INTO lpg_prices (effective_date, size, kind, price, notes, created_by_name) VALUES (?,?,?,?,?,?)",
+                    (day, size, kind, price, notes, session["user"]["name"]))
+            except sqlite3.IntegrityError:
+                conn.rollback()
+                return jsonify(error=f"There is already a {label} effective {day}. Cancel that entry first if it is wrong."), 409
+            audit(conn, "CREATE", "LPG_PRICES", cur.lastrowid, f"{label} {price:,.2f} effective {day}")
+        conn.commit()
+    finally:
+        conn.close()
+    return jsonify(ok=True, saved=len(entries)), 201
+
+
+@app.post("/api/lpg-prices/<int:eid>/cancel")
+@roles_required(*LPG_PRICE_ROLES)
+def cancel_lpg_price(eid):
+    reason = str((request.get_json(silent=True) or {}).get("reason") or "").strip()
+    if not reason:
+        return jsonify(error="Enter the reason for cancelling"), 400
+    conn = get_db()
+    r = conn.execute("SELECT * FROM lpg_prices WHERE id=?", (eid,)).fetchone()
+    if not r or r["status"] != "ACTIVE":
+        conn.close()
+        return jsonify(error="Entry not found or already cancelled"), 404
+    conn.execute("""UPDATE lpg_prices SET status='CANCELLED', cancelled_at=datetime('now'), cancelled_by_name=?,
+                    cancel_reason=? WHERE id=?""", (session["user"]["name"], reason, eid))
+    audit(conn, "CANCEL", "LPG_PRICES", eid,
+          f"{r['size']}kg {LPG_KIND_LABELS[r['kind']].lower()} {r['price']:,.2f} effective {r['effective_date']}: {reason}")
+    conn.commit()
+    conn.close()
+    return jsonify(ok=True)
+
+
+@app.get("/api/lpg-prices/export")
+@roles_or_module_required(*LPG_PRICE_ROLES, module="lpg_prices")
+def export_lpg_prices():
+    fmt = request.args.get("format", "xlsx")
+    if fmt not in ("xlsx", "pdf"):
+        return jsonify(error="format must be xlsx or pdf"), 400
+    try:
+        date_from, date_to = _lpg_price_dates()
+    except ValueError as e:
+        return jsonify(error=str(e)), 400
+    conn = get_db()
+    data = build_lpg_prices(conn, date_from, date_to)
+    audit(conn, "EXPORT", "LPG_PRICES", None, f"LPG price movement ({fmt}) {date_from or 'start'} to {date_to or 'latest'}")
+    conn.commit()
+    conn.close()
+
+    def val(v):
+        return "" if v is None else v
+    cur_rows = []
+    for s in data["sizes"]:
+        for k in s["kinds"]:
+            e = s["current"].get(k)
+            if e:
+                cur_rows.append((s["label"], LPG_KIND_LABELS[k], e["date"], val(e["previous"]), e["price"],
+                                 val(e["change"]), val(s["margins"].get(k))))
+    tables = [(f"Current prices {data['today']}",
+               ["Size", "Price type", "Effective", "Previous", "Current", "Change", "Margin over plant"], cur_rows)]
+    for s in data["sizes"]:
+        heads = ["Effective"]
+        for k in s["kinds"]:
+            heads += [LPG_KIND_LABELS[k], "Change"]
+        heads.append("Selling margin")
+        if "BEST" in s["kinds"]:
+            heads.append("Best margin")
+        heads.append("Notes")
+        rows = []
+        for t in reversed(s["timeline"]):
+            row = [t["date"]]
+            for k in s["kinds"]:
+                row += [val(t["prices"].get(k)), val(t["entries"].get(k, {}).get("change"))]
+            row.append(val(t["margins"]["SELLING"]))
+            if "BEST" in s["kinds"]:
+                row.append(val(t["margins"]["BEST"]))
+            row.append("; ".join(dict.fromkeys(e["notes"] for e in t["entries"].values() if e["notes"])))
+            rows.append(tuple(row))
+        tables.append((f"{s['label']} movement", heads, rows))
+    stamp = datetime.now().strftime("%Y%m%d-%H%M")
+    period = f"{date_from or 'Start'} to {date_to or 'latest'}"
+    if fmt == "pdf":
+        return sections_pdf_response("LPG Price Movement", period, tables, f"lpg-prices-{stamp}.pdf",
+                                     notes=["Best price is the 50kg price offered to commercial clients. "
+                                            "Margin = price less the plant cost in effect on that date."])
+    return sections_xlsx_response(tables, f"lpg-prices-{stamp}.xlsx", title=f"LPG Price Movement - {period}")
+
+
 # ---------------------------------------------------------------- static frontend
 
 @app.get("/")
