@@ -80,6 +80,7 @@ const NAV = [
   { id: "client_map", label: "Client Map", icon: "\u{1F5FA}\uFE0F", module: "client_map" },
 
   { section: "Sales Department" },
+  { id: "prospects", label: "Projected Clients", icon: "\u{1F91D}", module: "prospects" },
   { id: "customer_growth", label: "Customer Growth", icon: "\u{1F331}", module: "customer_growth" },
   { id: "sales_targets", label: "Sales Targets", icon: "\u{1F3AF}", module: "sales_targets" },
 
@@ -95,8 +96,6 @@ const NAV = [
   { section: "Fleet & Staff" },
   { id: "vehicles", label: "Vehicles", icon: "\u{1F697}", module: "vehicles" },
   { id: "employees", label: "Employees", icon: "\u{1F477}", module: "employees" },
-  { id: "staff_schedule", label: "Staff Schedule", icon: "\u{1F4C5}", module: "staff_schedule" },
-  { id: "kpi", label: "Employee KPI", icon: "\u{1F4C8}", module: "kpi" },
 
   { section: "Reports & Admin" },
   { id: "reports", label: "Reports", icon: "\u{1F4CA}", module: "reports" },
@@ -237,7 +236,6 @@ function render() {
     users: renderUsers, products: renderProducts, locations: renderLocations, discounts: renderDiscounts, system_reset: renderSystemReset,
     audit: renderAudit, cylinder_deposits: renderCylinderDeposits,
     hauling: renderHauling, vehicles: renderVehicles, employees: renderEmployees,
-    staff_schedule: renderStaffSchedule, kpi: renderKpi,
     booked_orders: renderBookedOrders, incident_reports: renderIncidentReports, roles: renderRoles,
     commercial_deliveries: renderCommercialDeliveries, eod_report: renderEndOfDay,
     customer_growth: renderCustomerGrowth, sales_targets: renderSalesTargets, stock_import: renderStockImport,
@@ -246,6 +244,7 @@ function render() {
     delivery_schedule: renderDeliverySchedule,
     expense_funds: renderExpenseFunds, my_expense_fund: renderMyExpenseFund,
     memos: renderMemos, cashback: renderCashback, analytics: renderAnalytics, lpg_prices: renderLpgPrices,
+    prospects: renderProspects,
   };
   (views[state.view] || renderDashboard)(c);
 }
@@ -3999,7 +3998,7 @@ async function renderSystemReset(c) {
         <li>Transfers / dispatches <span class="badge gray">${n.transfers}</span>, inventory ledger <span class="badge gray">${n.inventory_movements}</span>, cylinder deposits</li>
         <li>Stock on hand set to <b>0</b> (now ${n.stock_on_hand} full, ${n.empties_on_hand} empty). Encode the real opening stock afterwards (Inventory → + Adjust Stock).</li>
         <li>Booked orders <span class="badge gray">${n.booked_orders}</span>, commercial deliveries <span class="badge gray">${n.commercial_deliveries}</span>, hauling <span class="badge gray">${n.hauling}</span></li>
-        <li>Incident reports <span class="badge gray">${n.incident_reports}</span>, staff schedule <span class="badge gray">${n.staff_schedule}</span>, audit log <span class="badge gray">${n.audit_logs}</span></li>
+        <li>Incident reports <span class="badge gray">${n.incident_reports}</span>, audit log <span class="badge gray">${n.audit_logs}</span></li>
       </ul>
       <h4>Always kept</h4>
       <p style="font-size:13.5px;margin:0">Locations (${n.locations}), roles and permissions, customer categories, and <b>your own admin account</b>. Products are kept unless ticked below.</p>
@@ -4007,7 +4006,7 @@ async function renderSystemReset(c) {
 
     <div class="card" style="margin-bottom:14px">
       <h4 style="margin-top:0">Also clear (optional)</h4>
-      ${opt("rsCustomers", "Customers", n.customers, "Tick if the customer list is only test/demo data. Leave unticked if real customers were already encoded.")}
+      ${opt("rsCustomers", "Customers and projected clients", `${n.customers} / ${n.prospects}`, "Tick if the customer list is only test/demo data. Leave unticked if real customers were already encoded.")}
       ${opt("rsUsers", "All other user accounts", n.other_users, "Deletes every login except yours (including demo accounts like mgarcia, otaker, jsoliven). Create the real staff accounts in Users afterwards.")}
       ${opt("rsStaff", "Employees and vehicles", `${n.employees} / ${n.vehicles}`, "Tick only if these were test entries.")}
       ${opt("rsDiscounts", "Discounts & promos", n.discounts, "Tick if the discounts were only for testing.")}
@@ -4763,91 +4762,6 @@ async function renderEmployees(c) {
   load();
 }
 
-// ================================================================== STAFF SCHEDULE
-async function renderStaffSchedule(c) {
-  const canEdit = isAdminLike() || state.user.role === "MANAGER";
-  c.innerHTML = `
-    <div style="display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap">
-      <input type="date" id="schedFrom"><input type="date" id="schedTo">
-      <button class="btn" id="schedFilterBtn">Filter</button>
-      ${canEdit ? `<button class="btn green" id="newSchedBtn">+ Add Shift</button>` : ""}
-    </div>
-    <div id="schedTable">Loading...</div>`;
-  async function load() {
-    const from = document.getElementById("schedFrom").value, to = document.getElementById("schedTo").value;
-    const qs = new URLSearchParams(); if (from) qs.set("from", from); if (to) qs.set("to", to);
-    const rows = await api("/staff-schedule?" + qs.toString());
-    document.getElementById("schedTable").innerHTML = `<div class="table-wrap"><table><thead><tr>
-      <th>Date</th><th>Employee</th><th>Shift</th><th>Location</th><th>Notes</th>${canEdit ? "<th></th>" : ""}
-    </tr></thead><tbody>
-      ${rows.length ? rows.map(s => `<tr><td>${s.shift_date}</td><td>${esc(s.employee_name)}</td>
-        <td>${esc(s.shift_start || "")} – ${esc(s.shift_end || "")}</td><td>${esc(s.location_name || "")}</td><td>${esc(s.notes || "")}</td>
-        ${canEdit ? `<td><button class="btn small danger" onclick="deleteSchedule(${s.id})">Remove</button></td>` : ""}</tr>`).join("")
-        : `<tr><td colspan="${canEdit ? 6 : 5}" style="color:var(--muted)">No shifts scheduled in this range.</td></tr>`}
-    </tbody></table></div>`;
-  }
-  document.getElementById("schedFilterBtn").addEventListener("click", load);
-  if (canEdit) {
-    document.getElementById("newSchedBtn").addEventListener("click", async () => {
-      const employees = await api("/employees");
-      const empOpts = employees.map(e => `<option value="${e.id}">${esc(e.name)}</option>`).join("");
-      const locOpts = state.locations.map(l => `<option value="${l.id}">${esc(l.name)}</option>`).join("");
-      openModal("Add Shift", `
-        <div class="field"><label>Employee</label><select id="sEmp">${empOpts}</select></div>
-        <div class="field"><label>Date</label><input type="date" id="sDate"></div>
-        <div class="field"><label>Shift Start</label><input type="time" id="sStart"></div>
-        <div class="field"><label>Shift End</label><input type="time" id="sEnd"></div>
-        <div class="field"><label>Location</label><select id="sLoc">${locOpts}</select></div>
-        <div class="field"><label>Notes</label><input id="sNotes"></div>
-        <div class="modal-actions"><button class="btn" onclick="closeModal()">Cancel</button>
-          <button class="btn green" id="sSaveBtn">Save</button></div>
-      `, () => {
-        document.getElementById("sSaveBtn").addEventListener("click", async () => {
-          const shift_date = document.getElementById("sDate").value;
-          if (!shift_date) { toast("Date is required", "error"); return; }
-          try {
-            await api("/staff-schedule", { method: "POST", body: {
-              employee_id: document.getElementById("sEmp").value, shift_date,
-              shift_start: document.getElementById("sStart").value, shift_end: document.getElementById("sEnd").value,
-              location_id: document.getElementById("sLoc").value, notes: document.getElementById("sNotes").value,
-            }});
-            closeModal(); toast("Shift added", "success"); load();
-          } catch (e) {}
-        });
-      });
-    });
-    window.deleteSchedule = async (id) => {
-      try { await api(`/staff-schedule/${id}`, { method: "DELETE" }); toast("Shift removed", "success"); load(); }
-      catch (e) {}
-    };
-  }
-  load();
-}
-
-// ================================================================== EMPLOYEE KPI
-async function renderKpi(c) {
-  c.innerHTML = `
-    <div style="display:flex;gap:8px;margin-bottom:12px">
-      <input type="date" id="kpiFrom"><input type="date" id="kpiTo">
-      <button class="btn" id="kpiFilterBtn">Filter</button>
-    </div>
-    <p style="color:var(--muted);font-size:13px">Built from actual recorded sales per cashier — no separate data entry needed.</p>
-    <div id="kpiTable">Loading...</div>`;
-  async function load() {
-    const from = document.getElementById("kpiFrom").value, to = document.getElementById("kpiTo").value;
-    const qs = new URLSearchParams(); if (from) qs.set("from", from); if (to) qs.set("to", to);
-    const rows = await api("/reports/employee-kpi?" + qs.toString());
-    document.getElementById("kpiTable").innerHTML = `<div class="table-wrap"><table><thead><tr>
-      <th>Employee</th><th>Role</th><th>Location</th><th>Transactions</th><th>Total Sales</th><th>Avg Sale Value</th><th>Items Sold</th>
-    </tr></thead><tbody>
-      ${rows.map(r => `<tr><td>${esc(r.name)}</td><td>${r.role}</td><td>${esc(r.location_name || "")}</td>
-        <td>${r.transaction_count}</td><td>${money(r.total_sales)}</td><td>${money(r.avg_sale_value)}</td><td>${r.total_items_sold}</td></tr>`).join("")}
-    </tbody></table></div>`;
-  }
-  document.getElementById("kpiFilterBtn").addEventListener("click", load);
-  load();
-}
-
 // ================================================================== BOOKED ORDERS
 const bookedOrdersView = { q: "", from: "", to: "", status: "", order: "newest", page: 1, pageSize: 50 };
 async function renderBookedOrders(c) {
@@ -5269,7 +5183,7 @@ async function renderRoles(c) {
       dashboard: "Dashboard", pos: "POS", sales: "Sales", customers: "Customers (view)",
       receivables: "Receivables", inventory: "Inventory", inventory_ledger: "Inventory Ledger",
       cylinder_deposits: "Cylinder Deposits", transfers: "Dispatch / Transfers", hauling: "Hauling Schedule",
-      vehicles: "Vehicles", employees: "Employees", staff_schedule: "Staff Schedule", kpi: "Employee KPI",
+      vehicles: "Vehicles", employees: "Employees",
       reports: "Reports", audit: "Audit Log", booked_orders: "Booked Orders", incident_reports: "Incident Reports",
       commercial_deliveries: "50kg Commercial Billing", eod_report: "End of Day Report",
       receivables_summary: "Dashboard: Receivables Totals", customer_growth: "Customer Growth",
@@ -5284,6 +5198,7 @@ async function renderRoles(c) {
       expense_sub_release: "Expense Fund: release from own fund to other employees (e.g. Supervisor)",
       cashback: "Cashback (MRTO / ERTO / Solus monthly cashback: balances, report, corrections)",
       lpg_prices: "LPG Price Movement (plant cost, selling price, 50kg best price \u2014 view only outside Accounting / Manager)",
+      prospects: "Projected Clients (prospects, current LPG brand, usage, map, supply proposal)",
       analytics: "Analysis (payment efficiency, sales, product, expenses; Excel / PDF / PowerPoint)",
     };
     openModal(`${locked ? "View" : "Edit"} Modules — ${name}`, `

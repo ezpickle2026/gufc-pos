@@ -261,6 +261,7 @@ CREATE TABLE IF NOT EXISTS employees (
     notes TEXT
 );
 
+-- The Staff Schedule page was removed; the table stays so old shifts are not lost.
 CREATE TABLE IF NOT EXISTS staff_schedule (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     employee_id INTEGER NOT NULL REFERENCES employees(id),
@@ -826,6 +827,56 @@ CREATE TABLE IF NOT EXISTS lpg_price_products (
     PRIMARY KEY (entry_id, product_id)
 );
 
+-- Projected clients (prospects) and their LPG supply proposals. Names are
+-- kept as text so the history stays when a user is removed.
+CREATE TABLE IF NOT EXISTS prospects (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    business_name TEXT NOT NULL,
+    contact_person TEXT,
+    contact_position TEXT,
+    phone TEXT,
+    email TEXT,
+    address TEXT,
+    business_type TEXT,          -- e.g. Restaurant, Hotel, Retailer
+    category TEXT,               -- customer category it would fall under
+    status TEXT NOT NULL DEFAULT 'NEW',
+    current_brand TEXT,
+    current_supplier TEXT,
+    current_price TEXT,          -- as told by the client, e.g. "3,900 per 50kg"
+    usage_1_4 REAL NOT NULL DEFAULT 0,       -- average tanks per month
+    usage_11 REAL NOT NULL DEFAULT 0,
+    usage_50 REAL NOT NULL DEFAULT 0,
+    usage_other_kg REAL NOT NULL DEFAULT 0,  -- other sizes / bulk, in kg per month
+    follow_up_date TEXT,
+    handled_by TEXT,
+    notes TEXT,
+    latitude REAL,
+    longitude REAL,
+    created_at TEXT DEFAULT (datetime('now')),
+    created_by_name TEXT,
+    updated_at TEXT,
+    updated_by_name TEXT
+);
+
+CREATE TABLE IF NOT EXISTS prospect_proposals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    proposal_no TEXT UNIQUE NOT NULL,
+    prospect_id INTEGER NOT NULL REFERENCES prospects(id),
+    proposal_date TEXT NOT NULL,
+    valid_until TEXT NOT NULL,
+    items TEXT NOT NULL,         -- JSON [{product, unit, qty, price}], prices as offered
+    intro TEXT,
+    terms TEXT,
+    prepared_by TEXT,
+    prepared_position TEXT,
+    prepared_contact TEXT,
+    created_at TEXT DEFAULT (datetime('now')),
+    created_by_name TEXT,
+    updated_at TEXT,
+    updated_by_name TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_prospect_proposals_prospect ON prospect_proposals(prospect_id);
+
 CREATE TABLE IF NOT EXISTS app_settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL,
@@ -857,12 +908,12 @@ def _users_table_has_open_role(conn):
 MODULE_KEYS = [
     "dashboard", "pos", "sales", "customers", "receivables", "inventory",
     "inventory_ledger", "cylinder_deposits", "transfers", "hauling", "vehicles",
-    "employees", "staff_schedule", "kpi", "reports", "audit",
+    "employees", "reports", "audit",
     "booked_orders", "incident_reports", "commercial_deliveries",
     "eod_report", "receivables_summary", "customer_growth",
     "stock_import", "sales_targets", "driver_deliveries", "delivery_assign",
     "client_pin", "client_map", "remittances", "delivery_schedule",
-    "expense_funds", "expense_sub_release", "cashback", "analytics", "lpg_prices",
+    "expense_funds", "expense_sub_release", "cashback", "analytics", "lpg_prices", "prospects",
 ]
 
 # Roles with Admin-level access. OPERATION_HEAD can do everything Admin can
@@ -875,10 +926,10 @@ DEFAULT_ROLE_PERMISSIONS = {
     "MANAGER": [
         "dashboard", "sales", "customers", "receivables", "inventory",
         "inventory_ledger", "cylinder_deposits", "hauling", "vehicles",
-        "employees", "staff_schedule", "kpi", "reports", "audit",
+        "employees", "reports", "audit",
         "booked_orders", "incident_reports", "commercial_deliveries", "eod_report",
         "customer_growth", "sales_targets", "remittances", "delivery_schedule",
-        "expense_funds", "cashback", "analytics", "lpg_prices",
+        "expense_funds", "cashback", "analytics", "lpg_prices", "prospects",
     ],
     "ACCOUNTING": [
         "dashboard", "sales", "customers", "receivables", "reports", "eod_report",
@@ -887,11 +938,11 @@ DEFAULT_ROLE_PERMISSIONS = {
     ],
     "ATTENDANT": [
         "dashboard", "pos", "sales", "customers", "receivables", "inventory",
-        "cylinder_deposits", "staff_schedule", "booked_orders", "incident_reports",
+        "cylinder_deposits", "booked_orders", "incident_reports",
         "eod_report", "delivery_schedule",
     ],
     "DISPATCHER": [
-        "dashboard", "inventory", "transfers", "staff_schedule", "incident_reports",
+        "dashboard", "inventory", "transfers", "incident_reports",
         "commercial_deliveries", "stock_import", "delivery_assign", "client_pin",
         "delivery_schedule",
     ],
@@ -900,7 +951,7 @@ DEFAULT_ROLE_PERMISSIONS = {
         "transfers", "stock_import", "delivery_schedule",
     ],
     "SUPERVISOR": [
-        "dashboard", "sales", "inventory", "stock_import", "staff_schedule", "incident_reports",
+        "dashboard", "sales", "inventory", "stock_import", "incident_reports",
         "delivery_assign", "booked_orders", "transfers", "delivery_schedule", "expense_sub_release",
     ],
     "DELIVERY_DRIVER": ["driver_deliveries", "client_pin"],
@@ -1600,6 +1651,16 @@ def migrate_schema():
     conn.execute("""CREATE UNIQUE INDEX IF NOT EXISTS idx_lpg_prices_base ON lpg_prices(size, kind, effective_date)
                     WHERE status='ACTIVE' AND mode='BASE'""")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_lpg_prices_pending ON lpg_prices(effective_date) WHERE pos_status='PENDING'")
+    conn.commit()
+
+    # 50. Staff Schedule and Employee KPI pages removed; Projected Clients
+    #     page added, given by default to Manager. Runs once.
+    MIGRATION_KEY = "prospects_module"
+    if not conn.execute("SELECT 1 FROM schema_migrations WHERE migration_key=?", (MIGRATION_KEY,)).fetchone():
+        conn.execute("DELETE FROM role_permissions WHERE module_key IN ('staff_schedule', 'kpi')")
+        if conn.execute("SELECT 1 FROM roles WHERE name='MANAGER'").fetchone():
+            conn.execute("INSERT OR IGNORE INTO role_permissions (role_name, module_key) VALUES ('MANAGER', 'prospects')")
+        conn.execute("INSERT INTO schema_migrations (migration_key) VALUES (?)", (MIGRATION_KEY,))
     conn.commit()
 
     conn.close()

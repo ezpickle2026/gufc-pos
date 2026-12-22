@@ -32,6 +32,20 @@ model maps cleanly onto Postgres+Prisma if/when you want to migrate.
 
 ## What's new in this update
 
+- **Projected Clients (new page under *Sales Department*): prospects, their current LPG, and a ready one-page
+  LPG Supply Proposal.**
+  - Client details, category, status (New, Contacted, Proposal sent, Negotiation, Won, Lost), who handles it and the
+    next follow-up date; **current LPG brand**, supplier and price; **average usage per month** (1.4kg, 11kg and 50kg
+    tanks, or kg for other sizes), totalled in kg.
+  - **Pin the location**: tap the map, use the phone's GPS, or paste coordinates. The **Map** button shows every
+    pinned projected client, coloured by status.
+  - **Proposal**: already filled in from the client's usage, with the 50kg best price (LPG Price Movement) or the POS
+    price. Products, prices, quantities, message, terms and signatory are all editable. The PDF is always one page.
+    Prices on a proposal never change the POS price.
+  - Who: **Manager, Admin / Operation Head**, or any role given *Projected Clients* in Manage Roles.
+    System Reset clears projected clients only when *Customers and projected clients* is ticked.
+- **Staff Schedule and Employee KPI were removed.** Shifts already recorded stay in the database but have no page.
+
 - **LPG Price Movement (new page under *Customers & Money*): plant cost, selling price and 50kg best price.**
   - Tracks the **1.4kg, 11kg and 50kg** tanks separately: **Plant cost** and **Selling price** for all three, plus
     **Best price** for the 50kg (the offer to commercial clients).
@@ -303,7 +317,7 @@ model maps cleanly onto Postgres+Prisma if/when you want to migrate.
   location** (new **Import Stock** page under Inventory & Dispatch, with the list of past
   imports). Can also **void sales** at any location (Sales page → Void; the void reverses
   stock, empties and the receivable, and is logged in the Audit Log). Also has Dashboard,
-  Sales, Inventory, Staff Schedule and Incident Reports.
+  Sales, Inventory and Incident Reports.
 - **Order Taker** can now **Dispatch** (transfers) and **Import Stock** too.
 - **Accounting** can now fully manage customers' **Portal Logins** (create, reset password,
   disable, unlock, remove), same as Admin/Manager.
@@ -411,7 +425,7 @@ model maps cleanly onto Postgres+Prisma if/when you want to migrate.
   once when testing is over, before the client starts real operations. It always
   clears every transaction (sales, payments, receivables/arrears, transfers,
   inventory ledger, cylinder deposits, booked orders, commercial deliveries,
-  hauling, incident reports, staff schedule, audit log) and sets all stock to 0.
+  hauling, incident reports, audit log) and sets all stock to 0.
   It keeps locations, products/prices, roles, customer categories and the admin
   account doing the reset. Optional checkboxes also clear customers, all other user
   accounts (e.g. the demo logins), employees & vehicles, and discounts. Requires
@@ -587,18 +601,6 @@ actual current production database before I touched anything.
   Manager)
 - **Employees** — basic HR records, optionally linked to a login account (Admin
   + Manager)
-- **Staff Schedule** — a shift list (not a drag-and-drop calendar — see note
-  below) that Admin/Manager can build and everyone can view
-- **Employee KPI report** — sales performance per cashier (transactions, total
-  sales, average sale, items sold), built from data already tracked by the
-  POS — no extra data entry required (Admin + Manager)
-
-**Honest scope note on the staffing/KPI ask:** a real drag-and-drop staffing
-calendar and a fully custom KPI dashboard are each a meaningful project on
-their own — what's shipped here is a working, functional list-based schedule
-and a KPI report built from real sales data, which covers the substance of the
-request without pretending to be a polished calendar UI. That's a good next
-increment if it's worth the investment.
 
 **Database migration:** this update changes the schema (new tables, a couple
 of new columns, and a widened user-role constraint to add MANAGER). The app
@@ -677,8 +679,7 @@ your existing data will carry forward untouched.
   payments-by-method
 - **Reports**: sales (itemized, date-filtered), inventory, receivables aging —
   each exportable as real **.xlsx (Excel)** or **.pdf**, not print-to-PDF workarounds
-- **Vehicles**, **Hauling Schedule**, **Employees**, **Staff Schedule**, and an
-  **Employee KPI report** (Admin + Manager) — see "Honest scope note" above
+- **Vehicles**, **Hauling Schedule** and **Employees** (Admin + Manager)
 - Mobile-responsive throughout, print-friendly receipts and reports
 
 ## What's stubbed or left out (be aware before you rely on this)
@@ -687,8 +688,6 @@ your existing data will carry forward untouched.
 - Cashier shift open/close with cash-count variance — not built
 - Barcode scanning — not built
 - Notifications (low stock alerts, overdue accounts, etc. beyond the dashboard) — not built
-- A true drag-and-drop staffing calendar — the current Staff Schedule is a
-  filterable list, not a calendar widget (see "Honest scope note" above)
 - Fuel logs / cost-per-km tracking on vehicles — only maintenance/registration/
   insurance dates are tracked, not fuel consumption
 - Password-change-on-first-login — not enforced (do it manually — see checklist)

@@ -328,8 +328,7 @@ matrix = [
     ["Hauling Schedule", Y, Y, N, N, N, N],
     ["50kg Commercial Billing", Y, "Y + Invoice", N, N, Y, N],
     ["Vehicles / Employees", Y, Y, N, N, N, N],
-    ["Staff Schedule", "Edit", "Edit", N, V, V, N],
-    ["Employee KPI", Y, Y, N, N, N, N],
+    ["Projected Clients", Y, Y, N, N, N, N],
     ["Reports (Excel / PDF)", Y, Y, Y, N, N, N],
     ["Audit Log", Y, Y, N, N, N, N],
     ["Incident Reports", "Y + Resolve", "Y + Resolve", N, "File", "File", "File"],
@@ -370,10 +369,7 @@ P("The Dashboard shows today's sales, low-stock alerts and payments by method. A
   "Administrators also see the <b>Outstanding</b> and <b>Overdue Receivables</b> cards; other roles "
   "do not. Use the date shortcuts (<b>Today, Last 7 Days, Last 30 Days, This Month</b>) or pick "
   "dates and tap <b>Apply</b>.")
-section("2.4 Staff Schedule")
-P("Open <b>Staff Schedule</b> to see your shifts. Use the filters and tap <b>Filter</b>. Only "
-  "Administrators and Managers can add (<b>+ Add Shift</b>) or remove shifts.")
-section("2.5 Filing an Incident Report")
+section("2.4 Filing an Incident Report")
 P("Any role can report a problem: a leaking cylinder, a short delivery, a customer complaint, a "
   "vehicle issue or an accident.")
 steps([
@@ -391,7 +387,7 @@ chapter("3. Attendant (Cashier)", "Selling at the counter, collecting payments a
 role_card(
     "ATTENDANT",
     "Dashboard, POS, Sales, End of Day Report, Booked Orders, Customers (view), Receivables, "
-    "Cylinder Deposits, Inventory, Staff Schedule, Incident Reports",
+    "Cylinder Deposits, Inventory, Incident Reports",
     "Your assigned location only. You cannot see or sell from another showroom's stock.",
     "Ring up sales, accept payments, post payments on customer accounts, fulfil booked orders, "
     "handle cylinder returns and close your day with the End of Day Report.",
@@ -483,7 +479,7 @@ steps([
 chapter("4. Dispatcher", "Moving stock, receiving supplier deliveries and weighing commercial cylinders")
 role_card(
     "DISPATCHER",
-    "Dashboard, Inventory, Dispatch, 50kg Commercial Billing, Staff Schedule, Incident Reports",
+    "Dashboard, Inventory, Dispatch, 50kg Commercial Billing, Incident Reports",
     "Your assigned warehouse for inventory views. Dispatches move stock between any locations.",
     "Record every cylinder that leaves or arrives, receive supplier stock, and capture weights or "
     "meter readings for commercial accounts.",
@@ -646,7 +642,7 @@ role_card(
     "MANAGER",
     "Dashboard, Sales, End of Day Report, Booked Orders, Customers (view), Receivables, Cylinder "
     "Deposits (view), Inventory (view), Inv. Ledger, Hauling Schedule, 50kg Commercial Billing, "
-    "Vehicles, Employees, Staff Schedule, Employee KPI, Reports, Audit Log, Incident Reports, "
+    "Vehicles, Employees, Projected Clients, Reports, Audit Log, Incident Reports, "
     "Users, Manage Roles, Discounts &amp; Promos",
     "All locations.",
     "Supervise daily operations, invoice commercial accounts, plan hauling, manage staff and "
@@ -677,12 +673,13 @@ P("In <b>Hauling Schedule</b> tap <b>+ Schedule Hauling</b> to plan a trip to th
   "right of the printed calendar, split into <b>Domestic</b> (11kg, 1.4kg) and <b>Commercial</b> (50kg). In <b>Vehicles</b> keep "
   "each truck's maintenance, registration and insurance dates up to date with <b>+ New Vehicle</b> "
   "and <b>Edit</b>.")
-section("7.4 Staff: employees, schedule and KPI")
+section("7.4 Employees and projected clients")
 bullets([
     "<b>Employees</b>: keep HR records with <b>+ New Employee</b>; optionally link one to a login account.",
-    "<b>Staff Schedule</b>: build shifts with <b>+ Add Shift</b>. Everyone can view their own.",
-    "<b>Employee KPI</b>: transactions, total sales, average sale and items sold per cashier. Tap "
-    "<b>Run</b> for a date range. No extra data entry is needed.",
+    "<b>Projected Clients → + New Projected Client</b>: record the client's details, current LPG brand and "
+    "average monthly usage, and pin the location on the map. <b>Map</b> shows all pinned clients.",
+    "<b>Proposal</b> opens a ready LPG Supply Proposal. Change the products, prices and terms as needed, tap "
+    "<b>Save Proposal</b>, then <b>PDF</b> for the one-page copy to print or send.",
 ])
 section("7.5 Users and roles")
 steps([
@@ -751,10 +748,10 @@ section("8.6 System Reset (Go Live)")
 P("Run this <b>once</b>, when testing is finished and before real operations start.")
 bullets([
     "<b>Always cleared:</b> all sales, payments, receivables/arrears, transfers, inventory ledger, "
-    "cylinder deposits, booked orders, commercial deliveries, hauling, incident reports, staff "
-    "schedule and audit log. All stock is set to 0.",
+    "cylinder deposits, booked orders, commercial deliveries, hauling, incident reports "
+    "and audit log. All stock is set to 0.",
     "<b>Kept:</b> locations, products and prices, roles, customer categories and your admin account.",
-    "<b>Optional checkboxes</b> also clear customers, other user accounts (e.g. demo logins), "
+    "<b>Optional checkboxes</b> also clear customers and projected clients, other user accounts (e.g. demo logins), "
     "employees &amp; vehicles, discounts, and products.",
 ])
 steps([
@@ -851,7 +848,7 @@ checklist("Accounting", [
 checklist("Manager / Administrator", [
     "Review Dashboard, low-stock alerts and the Audit Log.",
     "Invoice PICKED_UP / ready-to-bill commercial records.",
-    "Resolve open Incident Reports; confirm tomorrow's Staff Schedule and Hauling.",
+    "Resolve open Incident Reports; confirm tomorrow's Hauling.",
     "Update product prices when Solane prices change.",
 ])
 
