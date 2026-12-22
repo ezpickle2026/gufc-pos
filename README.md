@@ -37,13 +37,18 @@ model maps cleanly onto Postgres+Prisma if/when you want to migrate.
     **Best price** for the 50kg (the offer to commercial clients).
   - Per size: current price, change from the previous one, **margin over plant cost** (flagged when below cost), a
     movement chart, a summary for the period (start, end, lowest, highest) and the full history. Excel / PDF.
-  - **+ Record Price**: choose the effective date and fill in only the prices that changed. A future date shows as
-    *Upcoming* until it takes effect. A wrong entry is cancelled with a reason and recorded again; nothing is deleted
-    and everything is in the Audit Log.
+  - **Set Base Price** once per price, then use **± Price Adjustment**: enter only how much each price goes up or
+    down and the new price is computed.
+  - **A selling price adjustment also changes the POS price** of every product of that size by the same amount, on
+    the effective date (a future date shows as *Upcoming* and reaches the POS by itself that day). Plant cost, best
+    price and base prices don't touch the POS. Packages and the commercial price per kg keep their own prices.
+  - A wrong entry is cancelled with a reason, latest first. Cancelling a selling price adjustment puts the POS price
+    back, unless it was changed in *Products* since then. Nothing is deleted; everything is in the Audit Log.
   - Recording and cancelling: **Accounting, Manager, Admin / Operation Head**. Any other role given *LPG Price
     Movement* in Manage Roles can only view and export.
-  - **Monitoring only**: it does not change POS prices (set in *Products*). The page warns when the selling price here
-    differs from Products. The price history is kept by System Reset (Go Live).
+  - Selling price adjustments (and cancelling them) need the same roles as changing a price in Products:
+    **Accounting, Admin / Operation Head**. The page warns when its selling price differs from Products. The price
+    history is kept by System Reset (Go Live).
 
 - **Analysis (new page under *Reports & Admin*): Accounts Payment Efficiency, Sales Performance, Product
   Performance and Expenses — with Excel, PDF report and PowerPoint exports.**

@@ -11858,9 +11858,12 @@ def analysis_export(kind):
 # ---------------------------------------------------------------- LPG price movement
 # Plant cost and selling price of the 1.4kg, 11kg and 50kg tanks by effective
 # date, plus the 50kg best price (the lowest offer to commercial clients).
-# Monitoring only: the prices charged in the POS stay in Products. A price
-# stays in effect until the next one. Entries are never edited or deleted — a
-# wrong one is cancelled with a reason and recorded again.
+# A base price is typed in once; after that a price adjustment (+/-) is added
+# to the price before it. A selling price adjustment also moves the POS price
+# of every product of that size by the same amount, on its effective date.
+# Plant cost, best price and base prices never touch the POS. Entries are never
+# edited or deleted — a wrong one is cancelled with a reason (which also puts
+# the POS price back) and recorded again.
 
 LPG_PRICE_ROLES = ("ADMIN", "MANAGER", "ACCOUNTING")  # record / cancel; the module alone is view only
 LPG_SIZES = {"1.4": ("PLANT", "SELLING"), "11": ("PLANT", "SELLING"), "50": ("PLANT", "SELLING", "BEST")}
@@ -11894,7 +11897,7 @@ def build_lpg_prices(conn, date_from=None, date_to=None):
     products = conn.execute("SELECT name, sku, price, cost FROM products WHERE active=1 AND price > 0 ORDER BY name").fetchall()
     sizes = []
     for size, kinds in LPG_SIZES.items():
-        running, latest, upcoming, opening, by_date = {}, {}, [], {}, {}
+        running, latest, upcoming, opening, timeline, newest = {}, {}, [], {}, [], {}
         for r in rows:
             if r["size"] != size:
                 continue
@@ -11902,7 +11905,8 @@ def build_lpg_prices(conn, date_from=None, date_to=None):
             prev = running.get(kind)
             entry = {"id": r["id"], "price": r["price"], "date": day, "previous": prev,
                      "change": round(r["price"] - prev, 2) if prev is not None else None,
-                     "notes": r["notes"], "by": r["created_by_name"]}
+                     "notes": r["notes"], "by": r["created_by_name"], "mode": r["mode"], "pos_status": r["pos_status"]}
+            newest[kind] = {"price": r["price"], "date": day}  # what the next adjustment is added to
             running[kind] = r["price"]
             if day <= today:
                 latest[kind] = entry
@@ -11911,12 +11915,14 @@ def build_lpg_prices(conn, date_from=None, date_to=None):
             if date_from and day < date_from:
                 opening[kind] = r["price"]
             elif not (date_to and day > date_to):
-                d = by_date.setdefault(day, {"date": day, "upcoming": day > today, "entries": {}})
+                # One row per date; a second change of the same price that day starts another.
+                if not timeline or timeline[-1]["date"] != day or kind in timeline[-1]["entries"]:
+                    timeline.append({"date": day, "upcoming": day > today, "entries": {}})
+                d = timeline[-1]
                 d["entries"][kind] = entry
                 d["prices"] = dict(running)  # every price in effect from this date
-        for d in by_date.values():
+        for d in timeline:
             d["margins"] = _lpg_margins(d["prices"])
-        timeline = list(by_date.values())
         summary = {}
         for k in kinds:
             seen = [d["entries"][k]["price"] for d in timeline if k in d["entries"]]
@@ -11926,7 +11932,7 @@ def build_lpg_prices(conn, date_from=None, date_to=None):
         sizes.append({
             "size": size, "label": f"{size}kg", "kinds": list(kinds), "current": latest,
             "margins": _lpg_margins({k: e["price"] for k, e in latest.items()}),
-            "upcoming": upcoming, "opening": opening, "timeline": timeline, "summary": summary,
+            "upcoming": upcoming, "newest": newest, "opening": opening, "timeline": timeline, "summary": summary,
             "products": [dict(p) for p in products if product_kg_size(p["name"], p["sku"]) == float(size)],
         })
     return {"today": today, "from": date_from, "to": date_to, "sizes": sizes}
@@ -11946,17 +11952,80 @@ def lpg_prices_view():
     conn.close()
     role = session["user"]["role"]
     data["can_edit"] = role in LPG_PRICE_ROLES or is_admin_like(role)
+    data["can_change_pos"] = _lpg_can_change_pos(role)
     return jsonify(data)
+
+
+def _lpg_can_change_pos(role):
+    """A selling price adjustment changes the POS price, so it needs the same
+    roles as changing a price in Products."""
+    return role in PRODUCT_PRICE_ROLES or is_admin_like(role)
+
+
+def _lpg_products(conn, size):
+    """Active products of a tank size that have a POS price."""
+    return [p for p in conn.execute("SELECT id, name, sku, price FROM products WHERE active=1 AND price > 0 ORDER BY name")
+            if product_kg_size(p["name"], p["sku"]) == float(size)]
+
+
+def _lpg_apply_to_pos(conn, entry):
+    """Move the POS price of the entry's tank size by its adjustment."""
+    changes = []
+    for p in _lpg_products(conn, entry["size"]):
+        new = round(p["price"] + entry["adjustment"], 2)
+        if new <= 0:
+            continue
+        conn.execute("UPDATE products SET price=? WHERE id=?", (new, p["id"]))
+        conn.execute("INSERT INTO lpg_price_products (entry_id, product_id, old_price, new_price) VALUES (?,?,?,?)",
+                     (entry["id"], p["id"], p["price"], new))
+        conn.execute("INSERT INTO audit_logs (username, action, module, record_id, details) VALUES (?,?,?,?,?)",
+                     (entry["created_by_name"] or "system", "UPDATE", "PRODUCTS", str(p["id"]),
+                      f"price {p['price']}->{new} by LPG price adjustment effective {entry['effective_date']}"))
+        changes.append({"name": p["name"], "old": p["price"], "new": new})
+    conn.execute("UPDATE lpg_prices SET pos_status='APPLIED' WHERE id=?", (entry["id"],))
+    return changes
+
+
+def _lpg_apply_due(conn):
+    """Apply every adjustment whose effective date has come, oldest first."""
+    due = conn.execute("""SELECT * FROM lpg_prices WHERE pos_status='PENDING' AND effective_date<=?
+                          ORDER BY effective_date, id""", (_memo_local_today(),)).fetchall()
+    return [c for e in due for c in _lpg_apply_to_pos(conn, e)]
+
+
+@app.before_request
+def _lpg_apply_due_prices():
+    """An adjustment dated ahead reaches the POS by itself: the first request
+    on or after its effective date applies it before anything reads a price."""
+    if not request.path.startswith("/api/"):
+        return
+    conn = get_db()
+    try:
+        if conn.execute("SELECT 1 FROM lpg_prices WHERE pos_status='PENDING' AND effective_date<=? LIMIT 1",
+                        (_memo_local_today(),)).fetchone():
+            conn.execute("BEGIN IMMEDIATE")  # one worker applies it; the others then find nothing due
+            _lpg_apply_due(conn)
+            conn.commit()
+    except sqlite3.OperationalError:
+        app.logger.warning("LPG price adjustment not applied yet; will retry on the next request", exc_info=True)
+        conn.rollback()
+    finally:
+        conn.close()
 
 
 @app.post("/api/lpg-prices")
 @roles_required(*LPG_PRICE_ROLES)
 def record_lpg_prices():
-    """Body: {effective_date, notes, prices: {"50": {"PLANT": 4200, ...}}}.
-    Blank prices are skipped; everything is saved, or nothing."""
+    """Body: {mode, effective_date, notes, prices: {"50": {"PLANT": 4200, ...}}}.
+    mode BASE: the values are prices. mode ADJUST: they are + / - amounts.
+    Blank values are skipped; everything is saved, or nothing."""
     d = request.get_json(silent=True)
     if not isinstance(d, dict) or not isinstance(d.get("prices"), dict):
         return jsonify(error="Enter at least one price"), 400
+    mode = d.get("mode") or "BASE"
+    if mode not in ("BASE", "ADJUST"):
+        return jsonify(error="Unknown entry type"), 400
+    adjust = mode == "ADJUST"
     try:
         day = datetime.strptime(str(d.get("effective_date") or "").strip(), "%Y-%m-%d").date().isoformat()
     except ValueError:
@@ -11972,30 +12041,63 @@ def record_lpg_prices():
                 continue
             label = f"{size}kg {LPG_KIND_LABELS[kind].lower()}"
             try:
-                price = round(float(v), 2)
+                value = round(float(v), 2)
             except (TypeError, ValueError):
                 return jsonify(error=f"{label}: enter a valid number"), 400
-            if not 0 < price < 1e7:  # also refuses NaN and infinity
+            if adjust and not (value != 0 and abs(value) < 1e7):  # also refuses NaN and infinity
+                return jsonify(error=f"{label}: the adjustment can't be zero"), 400
+            if not adjust and not 0 < value < 1e7:
                 return jsonify(error=f"{label}: must be more than zero"), 400
-            entries.append((size, kind, price, label))
+            if adjust and kind == "SELLING" and not _lpg_can_change_pos(session["user"]["role"]):
+                return jsonify(error="Only Accounting and Admin can adjust the selling price, because it changes the POS price"), 403
+            entries.append((size, kind, value, label))
     if not entries:
         return jsonify(error="Enter at least one price"), 400
     notes = str(d.get("notes") or "").strip()[:500] or None
     conn = get_db()
+
+    def refuse(msg, code=400):
+        conn.rollback()
+        return jsonify(error=msg), code
     try:
-        for size, kind, price, label in entries:
-            try:
-                cur = conn.execute(
-                    "INSERT INTO lpg_prices (effective_date, size, kind, price, notes, created_by_name) VALUES (?,?,?,?,?,?)",
-                    (day, size, kind, price, notes, session["user"]["name"]))
-            except sqlite3.IntegrityError:
-                conn.rollback()
-                return jsonify(error=f"There is already a {label} effective {day}. Cancel that entry first if it is wrong."), 409
-            audit(conn, "CREATE", "LPG_PRICES", cur.lastrowid, f"{label} {price:,.2f} effective {day}")
+        conn.execute("BEGIN IMMEDIATE")  # an adjustment builds on the latest price: one save at a time
+        for size, kind, value, label in entries:
+            active = "FROM lpg_prices WHERE status='ACTIVE' AND size=? AND kind=?"
+            price, pos_status = value, None
+            if adjust:
+                last = conn.execute(f"SELECT * {active} ORDER BY effective_date DESC, id DESC LIMIT 1", (size, kind)).fetchone()
+                if not last:
+                    return refuse(f"Set the base price of the {label} first")
+                if day < last["effective_date"]:
+                    return refuse(f"{label}: the latest price is effective {last['effective_date']}. "
+                                  "The adjustment can't be dated before it.")
+                price = round(last["price"] + value, 2)
+                if price <= 0:
+                    return refuse(f"{label}: the new price would be zero or less")
+                if kind == "SELLING":
+                    pos_status = "PENDING"
+                    low = [p["name"] for p in _lpg_products(conn, size) if round(p["price"] + value, 2) <= 0]
+                    if low:
+                        return refuse(f"The POS price of {', '.join(low)} would be zero or less")
+            else:
+                if conn.execute(f"SELECT 1 {active} AND mode='BASE' AND effective_date=?", (size, kind, day)).fetchone():
+                    return refuse(f"There is already a {label} effective {day}. Cancel that entry first if it is wrong.", 409)
+                nxt = conn.execute(f"SELECT mode, effective_date {active} AND effective_date>? ORDER BY effective_date, id LIMIT 1",
+                                   (size, kind, day)).fetchone()
+                if nxt and nxt["mode"] == "ADJUST":
+                    return refuse(f"{label}: the adjustment effective {nxt['effective_date']} was computed from the price before it. "
+                                  "Use a later date, or cancel that adjustment first.")
+            cur = conn.execute(
+                """INSERT INTO lpg_prices (effective_date, size, kind, price, mode, adjustment, pos_status, notes, created_by_name)
+                   VALUES (?,?,?,?,?,?,?,?,?)""",
+                (day, size, kind, price, mode, value if adjust else None, pos_status, notes, session["user"]["name"]))
+            audit(conn, "CREATE", "LPG_PRICES", cur.lastrowid,
+                  f"{label} " + (f"adjustment {value:+,.2f} = {price:,.2f}" if adjust else f"base price {price:,.2f}") + f" effective {day}")
+        pos = _lpg_apply_due(conn)
         conn.commit()
     finally:
         conn.close()
-    return jsonify(ok=True, saved=len(entries)), 201
+    return jsonify(ok=True, saved=len(entries), pos=pos), 201
 
 
 @app.post("/api/lpg-prices/<int:eid>/cancel")
@@ -12005,17 +12107,37 @@ def cancel_lpg_price(eid):
     if not reason:
         return jsonify(error="Enter the reason for cancelling"), 400
     conn = get_db()
-    r = conn.execute("SELECT * FROM lpg_prices WHERE id=?", (eid,)).fetchone()
-    if not r or r["status"] != "ACTIVE":
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        r = conn.execute("SELECT * FROM lpg_prices WHERE id=?", (eid,)).fetchone()
+        if not r or r["status"] != "ACTIVE":
+            return jsonify(error="Entry not found or already cancelled"), 404
+        if r["pos_status"] and not _lpg_can_change_pos(session["user"]["role"]):
+            return jsonify(error="Only Accounting and Admin can cancel a selling price adjustment, because it changes the POS price"), 403
+        nxt = conn.execute("""SELECT mode, effective_date FROM lpg_prices WHERE status='ACTIVE' AND size=? AND kind=?
+                              AND (effective_date>? OR (effective_date=? AND id>?)) ORDER BY effective_date, id LIMIT 1""",
+                           (r["size"], r["kind"], r["effective_date"], r["effective_date"], eid)).fetchone()
+        if nxt and nxt["mode"] == "ADJUST":
+            return jsonify(error=f"The adjustment effective {nxt['effective_date']} was computed from this price. Cancel the latest one first."), 400
+        restored, kept = [], []
+        for c in conn.execute("""SELECT c.*, p.name, p.price FROM lpg_price_products c JOIN products p ON p.id=c.product_id
+                                 WHERE c.entry_id=?""", (eid,)).fetchall():
+            if abs(c["price"] - c["new_price"]) > 0.004:  # changed in Products since then: leave it
+                kept.append(c["name"])
+                continue
+            conn.execute("UPDATE products SET price=? WHERE id=?", (c["old_price"], c["product_id"]))
+            audit(conn, "UPDATE", "PRODUCTS", c["product_id"],
+                  f"price {c['new_price']}->{c['old_price']}: LPG price adjustment cancelled")
+            restored.append(c["name"])
+        conn.execute("""UPDATE lpg_prices SET status='CANCELLED', cancelled_at=datetime('now'), cancelled_by_name=?,
+                        cancel_reason=?, pos_status=CASE WHEN pos_status IS NULL THEN NULL ELSE 'REVERSED' END WHERE id=?""",
+                     (session["user"]["name"], reason, eid))
+        audit(conn, "CANCEL", "LPG_PRICES", eid,
+              f"{r['size']}kg {LPG_KIND_LABELS[r['kind']].lower()} {r['price']:,.2f} effective {r['effective_date']}: {reason}")
+        conn.commit()
+    finally:
         conn.close()
-        return jsonify(error="Entry not found or already cancelled"), 404
-    conn.execute("""UPDATE lpg_prices SET status='CANCELLED', cancelled_at=datetime('now'), cancelled_by_name=?,
-                    cancel_reason=? WHERE id=?""", (session["user"]["name"], reason, eid))
-    audit(conn, "CANCEL", "LPG_PRICES", eid,
-          f"{r['size']}kg {LPG_KIND_LABELS[r['kind']].lower()} {r['price']:,.2f} effective {r['effective_date']}: {reason}")
-    conn.commit()
-    conn.close()
-    return jsonify(ok=True)
+    return jsonify(ok=True, restored=restored, kept=kept)
 
 
 @app.get("/api/lpg-prices/export")

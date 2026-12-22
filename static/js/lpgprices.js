@@ -1,7 +1,8 @@
 // ================================================================== LPG PRICE MOVEMENT
 // Plant cost and selling price of the 1.4kg, 11kg and 50kg tanks, plus the
 // 50kg best price (the offer to commercial clients), by effective date.
-// Monitoring only: POS prices are still set in Products. A wrong entry is
+// Set the base price once, then enter adjustments (+/-). A selling price
+// adjustment also moves the POS price on its effective date. A wrong entry is
 // cancelled with a reason and recorded again; everything is in the Audit Log.
 // Reuses the Analysis page's chart styles and tooltip (analytics.js).
 
@@ -56,7 +57,8 @@ async function renderLpgPrices(c) {
       <span style="flex:1"></span>
       <a class="btn" id="lpXlsx">\u{1F4CA} Excel</a>
       <a class="btn" id="lpPdf">\u{1F4C4} PDF</a>
-      <button class="btn green hidden" id="lpNew">+ Record Price</button>
+      <button class="btn hidden" id="lpBase">Set Base Price</button>
+      <button class="btn green hidden" id="lpAdj">\u00B1 Price Adjustment</button>
     </div>
     <div id="lpBody">Loading...</div>
     <div id="lpTip" class="an-tip hidden"></div>`;
@@ -65,11 +67,11 @@ async function renderLpgPrices(c) {
 
   const draw = () => {
     $("#lpBody").innerHTML = lpBodyHtml(data, f.size);
-    $("#lpNew").classList.toggle("hidden", !data.can_edit);
+    ["#lpBase", "#lpAdj"].forEach(s => $(s).classList.toggle("hidden", !data.can_edit));
     anWireCharts($("#lpBody"), $("#lpTip"));
     $("#lpBody").querySelectorAll(".an-tab").forEach(b => b.addEventListener("click", () => { f.size = b.dataset.k; draw(); }));
     $("#lpBody").querySelectorAll("[data-cancel]").forEach(b => b.addEventListener("click", () =>
-      lpCancelForm(Number(b.dataset.cancel), b.dataset.label, load)));
+      lpCancelForm(Number(b.dataset.cancel), b.dataset.label, b.dataset.pos, load)));
   };
   const load = async () => {
     const q = new URLSearchParams();
@@ -98,7 +100,8 @@ async function renderLpgPrices(c) {
     f.from = $("#lpFrom").value; f.to = $("#lpTo").value;
     load();
   }));
-  $("#lpNew").addEventListener("click", () => lpPriceForm(data, load));
+  $("#lpBase").addEventListener("click", () => lpPriceForm(data, "BASE", load));
+  $("#lpAdj").addEventListener("click", () => lpPriceForm(data, "ADJUST", load));
   await load();
 }
 
@@ -138,9 +141,11 @@ function lpBodyHtml(data, size) {
       ${sel.kinds.map(k => {
         const e = d.entries[k], p = d.prices[k];
         if (!e) return `<td style="text-align:right;color:var(--muted)">${p === undefined ? "\u2014" : money(p)}</td>`;
-        return `<td ${right}><b>${money(e.price)}</b>${data.can_edit ? ` <button class="btn small" style="padding:1px 6px" title="Cancel this entry"
-            aria-label="Cancel this entry" data-cancel="${e.id}" data-label="${esc(`${sel.label} ${LP_KINDS[k].label} ${money(e.price)}, effective ${lpDate(e.date)}`)}">\u2715</button>` : ""}
-          <div style="font-size:11.5px">${lpChange(e.change, k, e.previous)}</div></td>`;
+        return `<td ${right}><b>${money(e.price)}</b>${data.can_edit && (!e.pos_status || data.can_change_pos) ? ` <button class="btn small" style="padding:1px 6px" title="Cancel this entry"
+            aria-label="Cancel this entry" data-cancel="${e.id}" data-pos="${e.pos_status || ""}" data-label="${esc(`${sel.label} ${LP_KINDS[k].label} ${money(e.price)}, effective ${lpDate(e.date)}`)}">\u2715</button>` : ""}
+          <div style="font-size:11.5px">${lpChange(e.change, k, e.previous)}</div>
+          ${e.mode === "BASE" ? `<span class="badge gray">Base price</span>` : e.pos_status === "APPLIED" ? `<span class="badge green">POS updated</span>`
+            : e.pos_status === "PENDING" ? `<span class="badge blue">POS on ${lpDate(e.date, true)}</span>` : ""}</td>`;
       }).join("")}
       <td ${right}>${lpMargin(d.margins.SELLING)}</td>
       ${sel.kinds.includes("BEST") ? `<td ${right}>${lpMargin(d.margins.BEST)}</td>` : ""}
@@ -237,69 +242,115 @@ function lpChart(s, data) {
       ${grid}${mark}${lines}${labels}${hits}</svg>`;
 }
 
-function lpPriceForm(data, done) {
-  openModal("Record LPG Price", `
+// mode "BASE": type the price itself. mode "ADJUST": type how much it goes up
+// or down; the new price is computed, and the selling price also moves the POS.
+function lpPriceForm(data, mode, done) {
+  const adjust = mode === "ADJUST";
+  const field = (s, k) => {
+    const last = s.newest[k], name = `${s.label} ${LP_KINDS[k].label}`;
+    if (!adjust) {
+      // First selling price: start from what the POS charges now, if that is one price.
+      const pos = [...new Set(s.products.map(p => p.price))];
+      const start = k === "SELLING" && !last && pos.length === 1 ? pos[0].toFixed(2) : "";
+      return `<div class="field"><label>${LP_KINDS[k].label}</label>
+        <input type="number" min="0.01" step="0.01" inputmode="decimal" data-kind="${k}" aria-label="${name}" value="${start}"
+          placeholder="${last ? last.price.toFixed(2) : "0.00"}">
+        <div data-info="${k}" style="font-size:11.5px;min-height:15px">${start ? "From the POS price" : ""}</div></div>`;
+    }
+    const block = !last ? "Set the base price first" : k === "SELLING" && !data.can_change_pos ? "Accounting / Admin only" : "";
+    return `<div class="field"><label>${LP_KINDS[k].label}${last ? ` <span style="font-weight:400">${money(last.price)}</span>` : ""}</label>
+      <div style="display:flex;gap:4px"><select data-sign="${k}" aria-label="${name}: up or down" style="width:62px;flex:none;padding-left:6px;padding-right:2px" ${block ? "disabled" : ""}>
+          <option value="1">\u25B2 +</option><option value="-1">\u25BC \u2212</option></select>
+        <input type="number" min="0.01" step="0.01" inputmode="decimal" data-kind="${k}" aria-label="${name} adjustment" placeholder="0.00" style="min-width:0" ${block ? "disabled" : ""}></div>
+      <div data-info="${k}" style="font-size:11.5px;min-height:15px;color:var(--muted)">${block}</div></div>`;
+  };
+  openModal(adjust ? "Price Adjustment" : "Set Base Price", `
     <div class="grid grid-2">
       <div class="field"><label>Effective date</label><input type="date" id="lfDate" value="${esc(data.today)}"></div>
       <div class="field"><label>Notes (optional)</label><input id="lfNotes" maxlength="500" placeholder="e.g. Plant price advisory"></div>
     </div>
-    <p style="font-size:12.5px;color:var(--muted);margin:0 0 8px">Fill in only the prices that changed. The current price is shown in gray.</p>
+    <p style="font-size:12.5px;color:var(--muted);margin:0 0 8px">${adjust
+      ? "Enter how much each price goes up or down. Leave the others blank."
+      : "Enter the starting prices. After this, use Price Adjustment for every change."}</p>
     ${data.sizes.map(s => `<div style="border-top:1px solid var(--border);padding-top:10px" data-size="${s.size}">
       <div class="an-h">${s.label}</div>
-      <div class="grid grid-3">${s.kinds.map(k => `<div class="field"><label>${LP_KINDS[k].label}</label>
-        <input type="number" min="0.01" step="0.01" inputmode="decimal" data-kind="${k}" aria-label="${s.label} ${LP_KINDS[k].label}"
-          placeholder="${s.current[k] ? s.current[k].price.toFixed(2) : "0.00"}">
-        <div data-info="${k}" style="font-size:11.5px;min-height:15px"></div></div>`).join("")}</div></div>`).join("")}
-    <div style="font-size:12px;color:var(--muted)">For monitoring only. This does not change the POS price; that is set in Products.</div>
+      <div class="grid grid-3">${s.kinds.map(k => field(s, k)).join("")}</div>
+      <div data-pos style="font-size:12px;margin-bottom:8px"></div></div>`).join("")}
+    <div style="font-size:12px;color:var(--muted)">${adjust
+      ? "A selling price adjustment also changes the POS price on the effective date. Plant cost and best price don't."
+      : "The base price does not change the POS price."}</div>
     <div class="modal-actions"><button class="btn" onclick="closeModal()">Cancel</button>
       <button class="btn green" id="lfSave">Save</button></div>`, (mb) => {
-    memoWide(mb, "640px");
-    data.sizes.forEach(s => {
-      const box = mb.querySelector(`[data-size="${s.size}"]`);
-      box.addEventListener("input", () => {
-        const now = {};
-        s.kinds.forEach(k => {
-          const v = box.querySelector(`[data-kind="${k}"]`).value;
-          now[k] = v !== "" ? Number(v) : s.current[k] ? s.current[k].price : null;
-        });
-        s.kinds.forEach(k => {
-          const typed = box.querySelector(`[data-kind="${k}"]`).value !== "", cur = s.current[k];
-          const parts = [];
-          if (typed && cur) parts.push(lpChange(Math.round((now[k] - cur.price) * 100) / 100, k, cur.price));
-          if (k !== "PLANT" && now[k] !== null && now.PLANT !== null && now[k] < now.PLANT)
-            parts.push(`<b style="color:var(--danger)">\u26A0 Below plant cost</b>`);
-          if (k === "BEST" && now.BEST !== null && now.SELLING !== null && now.BEST > now.SELLING)
-            parts.push(`<b style="color:var(--warn)">\u26A0 Above selling price</b>`);
-          box.querySelector(`[data-info="${k}"]`).innerHTML = parts.join("<br>");
-        });
+    memoWide(mb, "680px");
+    const valueOf = (box, k) => {
+      const el = box.querySelector(`[data-kind="${k}"]`);
+      if (el.value === "") return null;
+      return Number(el.value) * (adjust ? Number(box.querySelector(`[data-sign="${k}"]`).value) : 1);
+    };
+    const cents = v => Math.round(v * 100) / 100;
+    const refresh = () => data.sizes.forEach(s => {
+      const box = mb.querySelector(`[data-size="${s.size}"]`), now = {};
+      s.kinds.forEach(k => {
+        const v = valueOf(box, k), last = s.newest[k];
+        now[k] = v === null ? (last ? last.price : null) : adjust ? cents(last.price + v) : v;
       });
+      s.kinds.forEach(k => {
+        const v = valueOf(box, k), last = s.newest[k], parts = [];
+        if (box.querySelector(`[data-kind="${k}"]`).disabled) return;
+        if (v !== null && adjust) parts.push(`New price: <b style="color:var(--text)">${money(now[k])}</b>`);
+        if (v !== null && last) parts.push(lpChange(cents(now[k] - last.price), k, last.price));
+        if (v !== null && now[k] <= 0) parts.push(`<b style="color:var(--danger)">\u26A0 Must be more than zero</b>`);
+        if (k !== "PLANT" && now[k] !== null && now.PLANT !== null && now[k] < now.PLANT)
+          parts.push(`<b style="color:var(--danger)">\u26A0 Below plant cost</b>`);
+        if (k === "BEST" && now.BEST !== null && now.SELLING !== null && now.BEST > now.SELLING)
+          parts.push(`<b style="color:var(--warn)">\u26A0 Above selling price</b>`);
+        box.querySelector(`[data-info="${k}"]`).innerHTML = parts.join("<br>");
+      });
+      const v = adjust ? valueOf(box, "SELLING") : null, day = mb.querySelector("#lfDate").value;
+      // Adjustments still waiting for their date reach the POS before this one.
+      const waiting = s.upcoming.filter(e => e.pos_status === "PENDING").reduce((t, e) => t + e.change, 0);
+      const early = adjust && s.kinds.find(k => valueOf(box, k) && day && day < s.newest[k].date);
+      box.querySelector("[data-pos]").innerHTML = early
+        ? `<span style="color:var(--danger)">\u26A0 ${LP_KINDS[early].label} already has a price effective ${lpDate(s.newest[early].date)}. Use that date or later, or cancel that entry first.</span>`
+        : !v ? "" : s.products.length
+        ? `<b>POS ${day > data.today ? `on ${lpDate(day)}` : "now"}:</b> ` + s.products.map(p =>
+          `${esc(p.name)} ${money(p.price)} \u2192 <b>${money(cents(p.price + waiting + v))}</b>`).join(", ")
+        : `<span style="color:var(--warn)">\u26A0 No ${s.label} product in the POS to update.</span>`;
     });
+    mb.addEventListener("input", refresh);
     const btn = mb.querySelector("#lfSave");
     btn.addEventListener("click", async () => {
       const prices = {};
       for (const el of mb.querySelectorAll("[data-kind]")) {
-        if (el.validity.badInput) { toast(`${el.getAttribute("aria-label")}: enter a valid number`, "error"); el.focus(); return; }
-        if (el.value !== "") (prices[el.closest("[data-size]").dataset.size] ||= {})[el.dataset.kind] = el.value;
+        if (el.validity.badInput || Number(el.value) < 0) { toast(`${el.getAttribute("aria-label")}: enter a valid number`, "error"); el.focus(); return; }
+        const box = el.closest("[data-size]");
+        if (el.value !== "") (prices[box.dataset.size] ||= {})[el.dataset.kind] = valueOf(box, el.dataset.kind);
       }
       btn.disabled = true;
       try {
-        await api("/lpg-prices", { method: "POST", body: {
+        const r = await api("/lpg-prices", { method: "POST", body: { mode,
           effective_date: mb.querySelector("#lfDate").value, notes: mb.querySelector("#lfNotes").value, prices } });
-        closeModal(); toast("Price recorded", "success"); done();
+        closeModal();
+        toast(r.pos.length ? `Saved. POS price updated: ${r.pos.map(p => `${p.name} ${money(p.new)}`).join(", ")}` : "Saved", "success");
+        done();
       } catch (e) { btn.disabled = false; }
     });
   });
 }
 
-function lpCancelForm(id, label, done) {
+function lpCancelForm(id, label, pos, done) {
   openModal("Cancel price entry", `<p>${esc(label)}</p>
+    ${pos === "APPLIED" ? `<p style="font-size:13px;color:var(--warn)">\u26A0 The POS price also goes back to what it was before this adjustment.</p>` : ""}
     <div class="field"><label>Reason</label><input id="lcReason" placeholder="Why is this entry wrong?"></div>
     <div class="modal-actions"><button class="btn" onclick="closeModal()">Back</button>
       <button class="btn danger" id="lcGo">Cancel entry</button></div>`, (mb) => {
     mb.querySelector("#lcGo").addEventListener("click", async () => {
       try {
-        await api(`/lpg-prices/${id}/cancel`, { method: "POST", body: { reason: mb.querySelector("#lcReason").value } });
-        closeModal(); toast("Entry cancelled", "success"); done();
+        const r = await api(`/lpg-prices/${id}/cancel`, { method: "POST", body: { reason: mb.querySelector("#lcReason").value } });
+        closeModal();
+        toast(r.restored.length ? `Entry cancelled. POS price put back: ${r.restored.join(", ")}` : "Entry cancelled", "success");
+        if (r.kept.length) toast(`Not put back because the price was changed in Products: ${r.kept.join(", ")}`, "error");
+        done();
       } catch (e) {}
     });
   });
