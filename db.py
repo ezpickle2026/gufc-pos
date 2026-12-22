@@ -797,6 +797,24 @@ CREATE TABLE IF NOT EXISTS cashback_periods (
     total REAL NOT NULL DEFAULT 0
 );
 
+-- LPG price movement: one row per size, price type and effective date.
+-- Names are kept as text so the history stays when a user is removed.
+CREATE TABLE IF NOT EXISTS lpg_prices (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    effective_date TEXT NOT NULL,
+    size TEXT NOT NULL,          -- '1.4' | '11' | '50'
+    kind TEXT NOT NULL,          -- PLANT | SELLING | BEST (BEST = 50kg only)
+    price REAL NOT NULL,
+    notes TEXT,
+    status TEXT NOT NULL DEFAULT 'ACTIVE',  -- ACTIVE | CANCELLED
+    created_at TEXT DEFAULT (datetime('now')),
+    created_by_name TEXT,
+    cancelled_at TEXT,
+    cancelled_by_name TEXT,
+    cancel_reason TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_lpg_prices_active ON lpg_prices(size, kind, effective_date) WHERE status='ACTIVE';
+
 CREATE TABLE IF NOT EXISTS app_settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL,
@@ -833,7 +851,7 @@ MODULE_KEYS = [
     "eod_report", "receivables_summary", "customer_growth",
     "stock_import", "sales_targets", "driver_deliveries", "delivery_assign",
     "client_pin", "client_map", "remittances", "delivery_schedule",
-    "expense_funds", "expense_sub_release", "cashback", "analytics",
+    "expense_funds", "expense_sub_release", "cashback", "analytics", "lpg_prices",
 ]
 
 # Roles with Admin-level access. OPERATION_HEAD can do everything Admin can
@@ -849,12 +867,12 @@ DEFAULT_ROLE_PERMISSIONS = {
         "employees", "staff_schedule", "kpi", "reports", "audit",
         "booked_orders", "incident_reports", "commercial_deliveries", "eod_report",
         "customer_growth", "sales_targets", "remittances", "delivery_schedule",
-        "expense_funds", "cashback", "analytics",
+        "expense_funds", "cashback", "analytics", "lpg_prices",
     ],
     "ACCOUNTING": [
         "dashboard", "sales", "customers", "receivables", "reports", "eod_report",
         "receivables_summary", "customer_growth", "commercial_deliveries", "remittances",
-        "expense_funds", "cashback", "analytics",
+        "expense_funds", "cashback", "analytics", "lpg_prices",
     ],
     "ATTENDANT": [
         "dashboard", "pos", "sales", "customers", "receivables", "inventory",
@@ -1549,6 +1567,17 @@ def migrate_schema():
         for role_name in ("ACCOUNTING", "MANAGER"):
             if conn.execute("SELECT 1 FROM roles WHERE name=?", (role_name,)).fetchone():
                 conn.execute("INSERT OR IGNORE INTO role_permissions (role_name, module_key) VALUES (?, 'analytics')",
+                             (role_name,))
+        conn.execute("INSERT INTO schema_migrations (migration_key) VALUES (?)", (MIGRATION_KEY,))
+    conn.commit()
+
+    # 48. LPG Price Movement page (plant cost, selling price, 50kg best
+    #     price), given by default to Accounting and Manager. Runs once.
+    MIGRATION_KEY = "lpg_prices_module"
+    if not conn.execute("SELECT 1 FROM schema_migrations WHERE migration_key=?", (MIGRATION_KEY,)).fetchone():
+        for role_name in ("ACCOUNTING", "MANAGER"):
+            if conn.execute("SELECT 1 FROM roles WHERE name=?", (role_name,)).fetchone():
+                conn.execute("INSERT OR IGNORE INTO role_permissions (role_name, module_key) VALUES (?, 'lpg_prices')",
                              (role_name,))
         conn.execute("INSERT INTO schema_migrations (migration_key) VALUES (?)", (MIGRATION_KEY,))
     conn.commit()

@@ -73,6 +73,7 @@ const NAV = [
   { id: "receivables", label: "Receivables", icon: "\u{1F4B0}", module: "receivables" },
   { id: "remittances", label: "Remittance & Deposits", icon: "\u{1F3E6}", module: "remittances" },
   { id: "cashback", label: "Cashback", icon: "\u{1F381}", module: "cashback" },
+  { id: "lpg_prices", label: "LPG Price Movement", icon: "\u{1F4C9}", module: "lpg_prices" },
   { id: "expense_funds", label: "Expense Funds", icon: "\u{1F4B8}", module: "expense_funds" },
   { id: "my_expense_fund", label: "My Expense Fund", icon: "\u{1F45B}", any: true },
   { id: "cylinder_deposits", label: "Cylinder Deposits", icon: "\u{1F6E2}\uFE0F", module: "cylinder_deposits" },
@@ -244,7 +245,7 @@ function render() {
     client_pin: renderClientPin, client_map: renderClientMap, remittances: renderRemittances,
     delivery_schedule: renderDeliverySchedule,
     expense_funds: renderExpenseFunds, my_expense_fund: renderMyExpenseFund,
-    memos: renderMemos, cashback: renderCashback, analytics: renderAnalytics,
+    memos: renderMemos, cashback: renderCashback, analytics: renderAnalytics, lpg_prices: renderLpgPrices,
   };
   (views[state.view] || renderDashboard)(c);
 }
@@ -5282,6 +5283,7 @@ async function renderRoles(c) {
       expense_funds: "Expense Funds (release funds to employees, review expenses & replenishments)",
       expense_sub_release: "Expense Fund: release from own fund to other employees (e.g. Supervisor)",
       cashback: "Cashback (MRTO / ERTO / Solus monthly cashback: balances, report, corrections)",
+      lpg_prices: "LPG Price Movement (plant cost, selling price, 50kg best price \u2014 view only outside Accounting / Manager)",
       analytics: "Analysis (payment efficiency, sales, product, expenses; Excel / PDF / PowerPoint)",
     };
     openModal(`${locked ? "View" : "Edit"} Modules — ${name}`, `
